@@ -904,6 +904,7 @@ class AirWing(object):
         """Rebuild from the matching species reserve once, also for partial groups."""
         group.pop('aa_credit',None)
         group.pop('passive_credit',None)
+        group.pop('strafe_damage',None)
         kind = group['kind']
         fill = min(group['maximum'] - group['count'], self.pool[kind])
         self.pool[kind] -= fill
@@ -947,7 +948,6 @@ class AirWing(object):
             group['route'][:] = []
             group.pop('approaching',None)
             group.update(lock=None, intercept=None)
-            group.pop('strafe_damage',None)
             self._forget_target(w,out,group['plane_id'])
             self._service(w,out,group,True)
 

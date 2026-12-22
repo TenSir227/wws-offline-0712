@@ -151,6 +151,8 @@ class ArenaAirTests(unittest.TestCase):
         self.assertEqual(struct.unpack('<qi', contents(activation[2])), (key, 3))
         self.assertEqual(struct.unpack('<q3f', contents(activation[3])), (key, -30., 20., 172.))
         self.assertEqual(air.tick(w, 10.7), [])
+        # A surviving squadron can land with less than one plane lost to strafing.
+        air.groups[0]['strafe_damage'] = .75
         land = air.handle(w, 45, '\0' * 4 + '\x00\x0b\x00\x00')
         self.assertEqual(ids(land), [26, 145])
         self.assertEqual(struct.unpack('<BBq3fbBB', contents(land[1])[4:]),
@@ -167,6 +169,7 @@ class ArenaAirTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from('<qIB', contents(landed[2])), (key, 0, 0))
         self.assertEqual(air.pool, before)
         again = air.handle(w, 45, own_ship_key(0))
+        self.assertEqual(air.groups[0].get('strafe_damage', 0.), 0.)
         self.assertEqual(ids(again), [26, 145, 84, 84, 132, 134, 144])
         self.assertEqual(contents(again[5]), contents(launch[5])[5:])
         self.assertEqual(again[6], launch[6])
