@@ -66,6 +66,7 @@ def _waterline(spec,armor):
 class HullCollider(object):
     def __init__(self,driver,ship,team):
         self.driver,self.team,self.full = driver,team,ship['hp']
+        self.species = ship.get('species')
         self.armor = ship.get('armor')
         self.radius = _radius(self.armor)
 

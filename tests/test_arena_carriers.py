@@ -258,6 +258,23 @@ class FleetCarriers(unittest.TestCase):
             m._visibility([])
             self.assertNotIn('receive_updateSquadron',[name for name,args in d.w.events])
 
+    def test_defensive_fire_disrupts_only_in_range_enemy_strikes(self):
+        d = battle()
+        m = d.fleet_air
+        wing = m.wings[2002]
+        g = next(g for g in wing.groups if g['kind']!='Fighter')
+        source = d.fleet.ships[PLAYER]
+        source.ship['aa'] = [dict(strength=1.,range=40.,defensive=True)]
+        g['pos'] = source.position
+        self.assertFalse(wing._disrupted(g))
+        d.air.aa_factor = 3.
+        self.assertTrue(wing._disrupted(g))
+        d.air.aa = False
+        self.assertFalse(wing._disrupted(g))
+        d.air.aa = True
+        g['pos'] = (source.position[0]+41.,0.,source.position[2])
+        self.assertFalse(wing._disrupted(g))
+
     def test_player_defense_toggle_loss_attribution_and_reserve_exhaustion(self):
         d = battle()
         m = d.fleet_air
@@ -274,6 +291,7 @@ class FleetCarriers(unittest.TestCase):
         m.defense([],1.)
         self.assertFalse(d.air.down)
         d.handle(18,cell())
+        g['aa_threshold']=1.
         m.defense([],1.)
         self.assertEqual((d.air.down,d.air.down_by_ship,wing.lost),(1,1,1))
         self.assertEqual(m.losses[(PLAYER,2002,'Fighter',BY_SHIP)],1)

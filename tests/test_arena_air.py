@@ -151,26 +151,31 @@ class ArenaAirTests(unittest.TestCase):
         self.assertEqual(struct.unpack('<qi', contents(activation[2])), (key, 3))
         self.assertEqual(struct.unpack('<q3f', contents(activation[3])), (key, -30., 20., 172.))
         self.assertEqual(air.tick(w, 10.7), [])
+        # A surviving squadron can land with less than one plane lost to strafing.
+        air.groups[0]['strafe_damage'] = .75
         land = air.handle(w, 45, '\0' * 4 + '\x00\x0b\x00\x00')
-        self.assertEqual(ids(land), [26, 145])
+        self.assertEqual(ids(land), [26, 145, 83])
+        self.assertEqual(contents(land[2]),'\0\7')
         self.assertEqual(struct.unpack('<BBq3fbBB', contents(land[1])[4:]),
                          (1, 84, 1001, -30., 0., 212., 0, 255, 0))
         approach = air.tick(w, 16.)
-        self.assertEqual(ids(approach), [26, 144, 129, 84, 84, 83, 125, 144, 115])
-        self.assertEqual(contents(approach[5]),'\0\7')
+        self.assertEqual(ids(approach), [26, 144, 129, 84, 84, 125, 144, 115])
         self.assertEqual([m['data'] for m in approach[3:5]], ['0006', '0007'])
-        self.assertEqual(struct.unpack('<qi', contents(approach[6])), (key, 4))
-        self.assertEqual([n[-1] for n in path_nodes(approach[7])[1]], [0, 4, 5])
-        landed = air.tick(w, 24.)
+        self.assertEqual(struct.unpack('<qi', contents(approach[5])), (key, 4))
+        self.assertEqual([n[-1] for n in path_nodes(approach[6])[1]], [0, 4, 5])
+        landing_end = air.active[7][0]
+        self.assertGreater(landing_end,16.)
+        landed = air.tick(w, landing_end)
         self.assertEqual(ids(landed), [26, 85, 134, 111, 84])
         self.assertEqual(landed[-1]['data'], '0002')
         self.assertEqual(struct.unpack_from('<qIB', contents(landed[2])), (key, 0, 0))
         self.assertEqual(air.pool, before)
         again = air.handle(w, 45, own_ship_key(0))
+        self.assertEqual(air.groups[0].get('strafe_damage', 0.), 0.)
         self.assertEqual(ids(again), [26, 145, 84, 84, 132, 134, 144])
         self.assertEqual(contents(again[5]), contents(launch[5])[5:])
         self.assertEqual(again[6], launch[6])
-        self.assertEqual(ids(air.tick(w, 35.)), [26, 85, 125, 129, 84, 144, 129])
+        self.assertEqual(ids(air.tick(w, landing_end+11.)), [26, 85, 125, 129, 84, 144, 129])
 
     def test_queue_cancel_and_independent_deck_updates(self):
         air, w = self.air, self.w
@@ -183,7 +188,7 @@ class ArenaAirTests(unittest.TestCase):
         launched = air.tick(w, 11.)
         self.assertEqual([m['data'] for m in launched if m['id'] == 84], ['0005','0204'])
         self.assertEqual(ids(launched).count(135), 1)
-        self.assertEqual(ids(air.handle(w, 45, '\0\x0b\0\0')), [26, 145])
+        self.assertEqual(ids(air.handle(w, 45, '\0\x0b\0\0')), [26, 145, 83])
         self.assertEqual(air.handle(w, 45, '\1\x0c\0\0')[-1]['data'], '0103')
         self.assertEqual(air.handle(w, 22, '\0' * 4 + '\1')[-1]['data'], '0102')
         self.assertEqual(air.tick(w, 17.)[-1]['id'], 115)
@@ -210,14 +215,14 @@ class ArenaAirTests(unittest.TestCase):
         key, orbit = path_nodes(waiting[1])
         self.assertEqual(key, air.groups[4]['plane_id'])
         self.assertNotEqual(orbit[0][:3], orbit[1][:3])
-        handoff = air.tick(w, 49.)
+        handoff = air.tick(w, air.active[7][0])
         self.assertEqual([m['data'] for m in handoff if m['id'] == 84], ['0202', '0407'])
         landing = next(m for m in handoff if m['id'] == 144)
         owner, nodes = path_nodes(landing)
         self.assertEqual(owner, key)
         self.assertEqual(nodes[0][:3], orbit[-1][:3])
         self.assertEqual([n[-1] for n in nodes], [0, 4, 5])
-        self.assertEqual(ids(air.tick(w, 58.)), [26, 85, 134, 111, 84])
+        self.assertEqual(ids(air.tick(w, air.active[7][0])), [26, 85, 134, 111, 84])
         self.assertEqual([air.groups[i]['state'] for i in (2, 4)], [2, 2])
         self.assertFalse(air.active)
 
@@ -282,15 +287,22 @@ class ArenaAirTests(unittest.TestCase):
         air.handle(w, 45, waypoint(0, 10., 105.))
         air.tick(w, 21.)
         self.assertEqual(air.hits, 0)
-        self.assertEqual(ids(air.handle(w, 45, '\0\x0b\0\0')), [26, 145])
+        self.assertEqual(ids(air.handle(w, 45, '\0\x0b\0\0')), [26, 145, 83])
         air.position = (20., 0., 200.)
-        self.assertEqual(ids(air.tick(w, 30.)), [26, 144, 129, 84, 84, 83, 125, 144, 115])
+        landing = air.tick(w, 30.)
+        self.assertEqual(ids(landing), [26, 144, 129, 84, 84, 125, 144, 115])
         x,y,z = air.groups[0]['pos']
         self.assertAlmostEqual(x, 20.)
         self.assertEqual((y,z), (5.,250.))
-        self.assertEqual(ids(air.tick(w, 38.)), [26, 85, 134, 111, 84])
+        # Check the announced approach and the final model's stagger.
+        from arena_effects import SCALE
+        approach = max(4.,50./(air.groups[0]['params']['landingSpeed']*SCALE))
+        self.assertAlmostEqual(path_nodes(landing[-2])[1][1][4],approach,places=5)
+        end = 30.+approach+2.+.5*air.groups[0]['count']
+        self.assertEqual(air.tick(w,end-.01),[])
+        self.assertEqual(ids(air.tick(w,end+.01)), [26, 85, 134, 111, 84])
         self.assertEqual(air.groups[0]['pos'], air.position)
-        self.assertEqual(air.tick(w, 39.), [])
+        self.assertEqual(air.tick(w,end+1.), [])
         self.assertEqual(air.hits, 0)
 
     def test_turning_carrier_and_queued_departure(self):

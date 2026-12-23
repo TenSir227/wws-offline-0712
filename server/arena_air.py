@@ -4,10 +4,14 @@ import json
 import math
 import os
 import pickle
+import random
 import struct
 from collections import Counter
 
 from arena_codec import message, select
+from arena_air_model import bomb_offsets, lane_offset, fighter_contact, losses as roll_losses, FIGHT_RATE
+from arena_air_model import aa_losses, aura_strength, recover
+from arena_air_model import air_torpedo_power, bomb_power, landing_approach, release_window, approach_time
 from arena_effects import (CATALOG as FLIGHT_DATA, SCALE, direction, distance as _distance,
                            shift, inside_ocean, spawn_positions)
 from port_ships import SHIPS, _installed
@@ -39,28 +43,9 @@ GENERATED, RESET, LAUNCH_START, LAUNCH_END, LAND_START, LAND_END = range(6)
 FORM_LAUNCH, FORM_MOVE, FORM_LAND = 2, 3, 4
 FORM_APPROACH, FORM_FIGHT, FORM_DROP, FORM_MANUAL = 1, 8, 9, 10
 FORM_EXIT, FORM_MANUAL_EXIT, FORM_STRAFE, FORM_STRAFE_ENTRY = 13, 14, 16, 17
-START_ATTACK, LOCK_ATTACK, END_ATTACK, LANDING_NOTICE = 4, 5, 6, 7
-BY_SHIP, BY_FIGHTER = 1, 6
+START_ATTACK, LOCK_ATTACK, END_ATTACK, RETURN_NOTICE = 4, 5, 6, 7
+BY_SHIP, BY_FIGHTER, BY_EXIT_FIGHT = 1, 6, 8
 FULL_ANIMATION = 1
-
-
-def _aa_attrition(group,contributions):
-    """Accumulate original aura strength/vitality ratios deterministically.
-
-    Ratios share the client's scale, so no invented HP multiplier is needed.
-    A partial contact persists until service, and overlapping ships combine.
-    """
-    ledger = group.setdefault('aa_credit',{})
-    for identity,damage in contributions.items():
-        ledger[identity] = ledger.get(identity,0.)+damage
-    attackers = []
-    while sum(ledger.values())>=1.-1e-9 and len(attackers)<group['count']:
-        total = sum(ledger.values())
-        attackers.append(max(ledger,key=lambda key:(ledger[key],-key)))
-        factor = max(0.,(total-1.)/total)
-        for key in ledger:
-            ledger[key] *= factor
-    return attackers
 
 
 def returning(group):
@@ -78,12 +63,20 @@ def vitality_factor(group):
 
 
 def fighter_factor(group,target):
-    p = group['params']
+    p = group.get('params',{})
     advantage = p.get('dogfight',0.)
     if not advantage:
         return 1.
     higher = SKILL_DATA['planes'].get(str(target['icon']),(0,0.))[0]-p['tier']
     return 1.+advantage*max(0,higher)
+
+
+def _air_vitality(group):
+    params = group.get('params') or FLIGHT_DATA['planes'].get(str(group['icon']),{})
+    vitality = params.get('vitalityAir',params.get('vitality',0.))
+    if returning(group):
+        vitality *= params.get('returnHealth',1.)
+    return vitality*group.get('health_factor',1.)
 
 
 def _return_fire(defender,attacker,dt):
@@ -97,8 +90,7 @@ def _return_fire(defender,attacker,dt):
     passive = defender['params'].get('passive',0.)
     if not passive or not defender['count']:
         return 0
-    params = attacker.get('params') or FLIGHT_DATA['planes'].get(str(attacker['icon']),{})
-    vitality = params.get('vitalityAir',params.get('vitality',0.))
+    vitality = _air_vitality(attacker)
     if not vitality:
         return 0
     credit = attacker.get('passive_credit',0.)+max(0.,dt)*passive*defender['count']/vitality
@@ -205,34 +197,33 @@ def _strafe_exposure(start, yaw, target, advance, seconds, area):
     return max(0.,end-begin)*seconds
 
 
-def _dive_pattern(target,yaw,params,manual,count,disrupted=False):
-    """Repeatable pattern inside the aircraft's own displayed ellipse."""
-    width,length = params['disruptedEllipse' if disrupted else 'ellipse'][manual]
-    points = []
-    for i in xrange(count):
-        radius = math.sqrt((i+.5)/count)
-        angle = i*2.39996323
-        points.append(shift(target,yaw,length*radius*math.sin(angle),width*radius*math.cos(angle)))
-    return points
+def _dive_pattern(target,yaw,params,manual,count,disrupted=False,rng=random):
+    ellipse = params['disruptedEllipse' if disrupted else 'ellipse'][manual]
+    offsets = bomb_offsets(rng,count,ellipse,params.get('innerRatio'),params.get('innerFraction',0.))
+    return [shift(target,yaw,along,across) for across,along in offsets]
 
 
-def _torpedo_pattern(release,yaw,params,manual,count,disrupted=False):
-    """Match the aim overlay and the actual model at each formationPlace."""
-    # m923f4c55.getTorpedoingZone / getTorpedoDropPoint, no random jitter.
+def _torpedo_pattern(release,yaw,params,manual,count,disrupted=False,rng=random,under_attack=False):
+    """Each aircraft keeps its formation slot and samples its own lane."""
     # Sort only to assign lanes, then send both lists in original slot order.
     slots = TORPEDO_SLOTS[params['formation']]
     positions,aims = [None]*count,[None]*count
-    step = params['interval'][manual]*params['attack']*SCALE
+    speed = params.get('defenseSpeed',params['attack']) if under_attack else params['attack']
+    step = params['interval'][manual]*speed*SCALE
+    width = params['disruptedSpread' if disrupted else 'spread'][manual]
+    depth = params.get('trailDepth',params['depth'])
     for rank,i in enumerate(sorted(range(count),key=lambda i:slots[i][1],reverse=True)):
         forward,across = slots[i]
-        offset = ((count-1)*.5-rank)*params['disruptedSpread' if disrupted else 'spread'][manual]/count
-        start = shift(release,yaw,forward-FORMATION_ORIGIN,across,-params['depth'])
+        offset = lane_offset(rng,rank,count,width)
+        start = shift(release,yaw,forward-FORMATION_ORIGIN,across,-depth)
         aims[i] = shift(release,yaw,params['aimDistance'],offset)
         positions[i] = shift(start,direction(start,aims[i]),step*i,0.,start[1])
     return positions,aims
 
 
 def _launch(w, out, group, ship, yaw):
+    for key in ('fight_remaining','aa_credit','aa_threshold','passive_credit','strafe_damage'):
+        group.pop(key,None)
     # The *first* path after activation is special (md79720d5 29/21,43,51).
     # The client substitutes the hull's moving deck nodes and staggers the
     # individual models. A generic first point skips that whole sequence.
@@ -253,13 +244,11 @@ def _launch(w, out, group, ship, yaw):
 
 def _landing(w, out, group, ship, yaw):
     key = group['plane_id']
-    approach = max(4., _distance(group['pos'], ship) / FLIGHT_RATE)
+    speed = group['params'].get('landingSpeed',0.)*SCALE or FLIGHT_RATE
+    approach = landing_approach(_distance(group['pos'],ship),speed)
     nodes = [_node(group['pos'], yaw),
              _node(_ahead(ship, yaw, -10., 2.), yaw, approach, LAND_START),
              _node(ship, yaw, 2., LAND_END)]
-    # LAND is still the head order. Surface consumables have no order stack.
-    if 'order' in group:
-        out.append(w.method('Avatar', 'receive_squadronNotify', [group['index'],LANDING_NOTICE]))
     out.append(w.method('Avatar', 'receive_squadronFormation', [key, FORM_LAND]))
     out.append(w.method('Avatar', 'receive_updateSquadron', [key, 0., nodes]))
     out.append(w.method('Avatar', 'receive_landSquadron', [key]))
@@ -326,19 +315,19 @@ class Catapult(object):
             self._stop(w,out)
             return False
         if not g.get('intercept'):
-            g.update(intercept=patrol['plane_id'],contact_time=0.)
+            g.update(intercept=patrol['plane_id'])
             out += [w.method('Avatar','receive_targetID',[g['plane_id'],g['intercept'],False]),
                     w.method('Avatar','receive_squadronFormation',[g['plane_id'],FORM_FIGHT])]
         target = shift(patrol['pos'],wing.clock,4.)
         end,_ = _advance(g,target,dt*g['params']['move']*SCALE,g['height'])
         _path(w,out,g,end,dt)
-        g['contact_time'] = g['contact_time']+dt if gap<=18. else 0.
         if wing.fleet_air and gap<=18. and _return_fire(patrol,g,dt):
             wing.fleet_air.loss(out,g,patrol['plane_id'])
             return True
-        if g['contact_time']>=2.5*vitality_factor(patrol):
-            g['contact_time'] = 0.
-            wing._engagement_loss(w,out,patrol,g['plane_id'])
+        if gap<=18.:
+            n = wing._fighter_losses(g,patrol,dt)
+            if n:
+                wing._engagement_loss(w,out,patrol,g['plane_id'],n)
         return True
 
     def tick(self,w,wing):
@@ -371,6 +360,8 @@ class Catapult(object):
 
 class AirWing(object):
     def __init__(self, sid, ship_data, enemy_id=2001):
+        self.pattern_rng = random.Random()
+        self.combat_rng = random.Random()
         self.map_bounds = None
         self.position, self.enemy_position = spawn_positions()
         self.yaw = math.pi
@@ -393,7 +384,9 @@ class AirWing(object):
         self.catapult_lost = False
         self.aa_zones = {}
         self.aa_components = ()
+        self.enemy_aa = ()
         self.aa_tracking = {}
+        self.aa_assignments = {}
         self.aa = True
         self.aa_factor = self.instruction_aa = 1.
         self.ai_aa_multiplier = 1.
@@ -434,9 +427,12 @@ class AirWing(object):
             icon, prep, spacing, meeting, height, radius, spin = icons[kind]
             # m923f4c55 37 and 34/1: owner/index and UI launch duration.
             params = dict(FLIGHT_DATA['planes'][str(icon)])
+            params['baseAttack'] = params['attack']
             params['tier'],params['passive'] = SKILL_DATA['planes'].get(str(icon),(0,0.))
             for speed_key in ('move','loaded','attack','escort'):
                 params[speed_key] *= f['airplanesSpeed']
+            if 'defenseSpeed' in params:
+                params['defenseSpeed'] *= f['airplanesSpeed']
             params['aura'] *= f['airplanesAntiAirAura']
             params['ammo'] *= f['airplanesAmmoCount']
             health = f['airplanesFighterVitalityTime' if kind=='Fighter' else 'airplanesBomberVitalityTime']
@@ -506,6 +502,8 @@ class AirWing(object):
 
     def float_loss(self,w,out,g,attacker,reason,cause):
         battery = self.catapults[g['index']]
+        if self.threat is g:
+            self._threat(w,out,None)
         battery._stop(w,out)
         out.append(w.method('Avatar','receive_planeDeath',[g['plane_id'],reason,attacker]))
         kind = 'Scout' if g['kind']=='Scout' else 'FloatFighter'
@@ -517,23 +515,31 @@ class AirWing(object):
         self._state(w,out,g,READY)
         self.catapult_lost = all(c.group['state']==READY for c in self.catapults)
 
-    def configure_defense(self, own, enemy, fighter, components=()):
+    def configure_defense(self, own, enemy, fighter, components=(), enemy_components=()):
         self.aa_zones = {self.owner:own, self.enemy_id:enemy}
         self.aa_components = components
+        self.enemy_aa = enemy_components
         self.aa_tracking = {key:0 for key in self.aa_zones}
         if not self.groups and fighter:
             self.patrol_spec = fighter
             self.patrol_charges = fighter['numConsumables']
 
-    def _track(self,w,out,ship,target):
-        # The client indexes airDefenseTargetId once for each fitted aura.
-        # Attribute order inside components is client-dependent. The arcade
-        # scene assigns a single visual focus to the ship's active effects.
-        count = len(self.aa_zones.get(ship,()))
-        if not count or self.aa_tracking[ship]==target:
+    def aircraft_bonus(self,health,recovery):
+        self.aircraft_health_factor = health
+        self.aircraft_recovery = recovery
+        for group in self.groups+[c.group for c in self.catapults]:
+            group['health_factor'] = health
+
+    def _track(self,w,out,ship,target,slots=None,gap=0.):
+        # One visible target per fitted aura, in the exported component order.
+        ranges = self.aa_zones.get(ship,())
+        if slots is None or len(slots)!=len(ranges):
+            slots = [target if gap<=radius else 0 for radius in ranges]
+        if not ranges or self.aa_assignments.get(ship,[0]*len(ranges))==slots:
             return
-        self.aa_tracking[ship] = target
-        out.extend([select(ship),w.property('Vehicle','airDefenseTargetId',[target]*count),select()])
+        self.aa_tracking[ship] = target if target and target in slots else next((x for x in slots if x),0)
+        self.aa_assignments[ship] = slots
+        out.extend([select(ship),w.property('Vehicle','airDefenseTargetId',slots),select()])
 
     def sync_defense(self,w,out):
         if self.fleet_air:
@@ -541,37 +547,31 @@ class AirWing(object):
             return
         if not self.aa_zones:
             return
+        visible = self.patrol and self.patrol.get('published',True)
         if self.ship_contacts:
             ships = self.ship_contacts()
             flying = [g for g in self.groups if g['state']==FLY and g['count']]
             flying.extend(c.group for c in self.catapults if c.group['state']==FLY)
             for identity,ship in sorted(ships.items()):
-                candidates = ([self.patrol] if self.patrol else []) if ship['team']==0 else flying
+                candidates = ([self.patrol] if visible else []) if ship['team']==0 else flying
                 if not ship['alive'] or identity==self.owner and not self.aa:
                     candidates = []
                 close = [(_distance(ship['position'],g['pos']),g['plane_id']) for g in candidates]
                 nearest = min(close) if close else None
-                self._track(w,out,identity,nearest[1] if nearest and nearest[0]<self._aa_radius(identity) else 0)
+                self._track(w,out,identity,nearest[1] if nearest else 0,gap=nearest[0] if nearest else 0.)
             return
         target = 0
-        if self.aa and self.patrol and _distance(self.patrol['pos'],self.position)<self._aa_radius(self.owner):
+        if self.aa and visible and _distance(self.patrol['pos'],self.position)<=self._aa_radius(self.owner):
             target = self.patrol['plane_id']
-        self._track(w,out,self.owner,target)
+        self._track(w,out,self.owner,target,gap=_distance(self.patrol['pos'],self.position) if target else 0.)
         active = [g for g in self.groups if g['state']==FLY and g['count']]
         active.extend(c.group for c in self.catapults if c.group['state']==FLY)
         nearest = min((_distance(self.enemy_position,g['pos']),g['plane_id'])
                       for g in active) if active and self.enemy_position else None
-        self._track(w,out,self.enemy_id,nearest[1] if nearest and
-                    nearest[0]<self._aa_radius(self.enemy_id) else 0)
+        self._track(w,out,self.enemy_id,nearest[1] if nearest else 0,gap=nearest[0] if nearest else 0.)
 
     def _aa_radius(self,ship):
-        if self.ship_contacts:
-            return max(self.aa_zones.get(ship,[]) or [0.])
-        # Only use the innermost engagement area in this short local match.
-        cap = 65. if ship==self.owner else 50.
-        if ship not in self.aa_zones:
-            return cap
-        return min(cap,max(self.aa_zones[ship] or [0.]))
+        return max(self.aa_zones.get(ship,[]) or [0.])
 
     def initial(self, w):
         """Once after onFirstVehicleBoard. The client has created ownSquadrons."""
@@ -656,7 +656,7 @@ class AirWing(object):
             target = self._friend(key)
             if not target:
                 return None
-            pos,team = target['pos'],0
+            pos,team = self._friend_position(target),0
         elif kind == ENEMY_PLANE:
             target = self._air_target(None,key)
             if not target or not self.fleet_air and self.can_see_patrol and not self.can_see_patrol(target):
@@ -678,10 +678,21 @@ class AirWing(object):
         return min(east,max(west,x)),y,min(north,max(south,z))
 
     def _friend(self, key):
+        # A launch order reserves this sortie while its service timer runs.
+        # Do not expose other players' decks or idle squadrons as targets.
+        for g in self.groups:
+            if g['plane_id']!=key or not g['count']:
+                continue
+            if g['state'] in (PREPARING,IN_LAUNCH_QUEUE) and 'order' in g:
+                return g
+            return g if g['state'] in (LAUNCHING,FLY,IN_LAND_QUEUE) else None
         if self.fleet_air:
             return self.fleet_air.friend(self.team,key)
-        return next((g for g in self.groups if g['plane_id'] == key and
-                     g['state'] in (LAUNCHING, FLY, IN_LAND_QUEUE) and g['count']), None)
+
+    def _friend_position(self, group):
+        if group['state'] in (PREPARING,IN_LAUNCH_QUEUE):
+            return self.position
+        return group['pos']
 
     def _opposing_groups(self):
         if self.fleet_air:
@@ -701,6 +712,15 @@ class AirWing(object):
             self.fleet_air.loss(out,target,attacker,count)
         else:
             self._patrol_loss(w,out,attacker,count)
+
+    def _fighter_losses(self,attacker,target,seconds):
+        # Floatplane records in older catalogs only carry speed and duration.
+        p = attacker.get('params',{})
+        if 'aura' not in p:
+            p = FLIGHT_DATA['planes'].get(str(attacker['icon']),{})
+        aura = p.get('aura',0.)*fighter_factor(attacker,target)
+        _,dose = fighter_contact(seconds,seconds,attacker['count'],aura,_air_vitality(target))
+        return roll_losses(target,'fight_remaining',dose,FIGHT_RATE,self.combat_rng)
 
     def _clear_route(self, w, out, group):
         if group['route']:
@@ -759,6 +779,12 @@ class AirWing(object):
             return []
         if append and (len(route) >= MAX_ORDERS or route and route[-1]['id'] == LAND):
             return []
+        # Capture the opposing squadron before clearing the intercept.
+        # A queued order has not broken contact. Old catalogs lack this field.
+        exit_target = None
+        if (command == EXIT_FIGHT and state == FLY and not append and group['count'] > 1
+                and group['params'].get('exitPenalty',0)):
+            exit_target = self._air_target(group,group['intercept'])
         out = [message(26, fixed=True)]
         if not append:
             self._clear_route(w, out, group)
@@ -771,6 +797,10 @@ class AirWing(object):
             group['order'] = self._order(w,out,group,LAUNCH,None)['uniqueID']
         if command != LAUNCH:
             route.append(self._order(w, out, group, command, goal))
+            if command==LAND and len(route)==1:
+                self._return_notice(w,out,group)
+            if exit_target and exit_target.get('kind','Fighter') == 'Fighter':
+                self._air_loss(w,out,group,exit_target['plane_id'],BY_EXIT_FIGHT)
             if state == FLY and len(route) == 1:
                 group['sample'] = self.clock
         return out
@@ -854,6 +884,7 @@ class AirWing(object):
             self._stop_fight(w, out, group)
         if group['state']==PREPARING and 'order' in group:
             self._pop(w,out,group,CANCELED)
+            self._forget_target(w,out,group['plane_id'],False)
             return out
         changes = {IN_LAUNCH_QUEUE: (LAUNCHING, READY), IN_LAND_QUEUE: (LANDING, FLY)}
         if group['state'] not in changes:
@@ -862,6 +893,8 @@ class AirWing(object):
         self.queue[stage].remove(group)
         self._pop(w, out, group, CANCELED)
         self._state(w, out, group, previous)
+        if stage==LAUNCHING:
+            self._forget_target(w,out,group['plane_id'],False)
         if previous == FLY:
             group['sample'] = self.clock
         return out
@@ -886,8 +919,7 @@ class AirWing(object):
         group.pop('side',None)
         group.pop('bearing',None)
         if group.pop('approaching',False):
-            out += [w.method('Avatar','receive_squadronNotify',[group['index'],END_ATTACK]),
-                    w.method('Avatar','receive_squadronFormation',[group['plane_id'],FORM_MOVE])]
+            out.append(w.method('Avatar','receive_squadronFormation',[group['plane_id'],FORM_MOVE]))
         group['lock'] = None
 
     def _finish_order(self, w, out, group, status=SUCCEEDED):
@@ -899,11 +931,41 @@ class AirWing(object):
         self._clear_route(w,out,group)
         self._stop_fight(w,out,group)
         group['route'].append(self._order(w,out,group,LAND,None))
+        self._return_notice(w,out,group)
+
+    @staticmethod
+    def _return_notice(w,out,group):
+        order = group['route'][0]
+        if not order.get('notified'):
+            order['notified'] = True
+            out.append(w.method('Avatar','receive_squadronNotify',[group['index'],RETURN_NOTICE]))
+
+    def opening_service(self,w):
+        """Start all preparation timers together at battle start, before orders."""
+        out = []
+        for group in self.groups:
+            if group['state']==READY and group['count']:
+                group['ready_at'] = self.clock+self._service_time(group)
+                self._state(w,out,group,PREPARING)
+        return out
+
+    def _service_time(self,group,destroyed=False):
+        seconds = group['params']['service'] * group['count'] * self.prep_factor
+        if self.command and 23 in self.skills:
+            seconds *= reload_bonus(self.skills,self.command.hp,self.command.full)
+        if self.burning and 29 in self.skills:
+            seconds *= self.skills[29]['burnTimePenalty']
+        if destroyed:
+            seconds *= group['params']['penalty']
+        return seconds
 
     def _service(self, w, out, group, destroyed=False):
         """Rebuild from the matching species reserve once, also for partial groups."""
         group.pop('aa_credit',None)
         group.pop('passive_credit',None)
+        group.pop('strafe_damage',None)
+        group.pop('fight_remaining',None)
+        group.pop('aa_threshold',None)
         kind = group['kind']
         fill = min(group['maximum'] - group['count'], self.pool[kind])
         self.pool[kind] -= fill
@@ -915,24 +977,18 @@ class AirWing(object):
         if not group['count']:
             self._state(w,out,group,DISBANDED)
         elif fill or group['spent'] or group['count'] < group['maximum']:
-            seconds = group['params']['service'] * group['count'] * self.prep_factor
-            if self.command and 23 in self.skills:
-                seconds *= reload_bonus(self.skills,self.command.hp,self.command.full)
-            if self.burning and 29 in self.skills:
-                seconds *= self.skills[29]['burnTimePenalty']
-            if destroyed:
-                seconds *= group['params']['penalty']
-            group['ready_at'] = self.clock + seconds
+            group['ready_at'] = self.clock + self._service_time(group,destroyed)
             self._state(w,out,group,PREPARING)
         else:
             self._state(w,out,group,READY)
 
-    def _air_loss(self,w,out,group,attacker):
-        if self.fleet_air:
-            by_ship = attacker in self.fleet_air.duel.fleet.ships
-        else:
-            by_ship = attacker == self.enemy_id or self.ship_contacts and attacker in self.ship_contacts()
-        reason = BY_SHIP if by_ship else BY_FIGHTER
+    def _air_loss(self,w,out,group,attacker,reason=None):
+        if reason is None:
+            if self.fleet_air:
+                by_ship = attacker in self.fleet_air.duel.fleet.ships
+            else:
+                by_ship = attacker == self.enemy_id or self.ship_contacts and attacker in self.ship_contacts()
+            reason = BY_SHIP if by_ship else BY_FIGHTER
         if group['count']==1:
             self._end_action(w,out,group)
             if self.threat is group:
@@ -947,7 +1003,6 @@ class AirWing(object):
             group['route'][:] = []
             group.pop('approaching',None)
             group.update(lock=None, intercept=None)
-            group.pop('strafe_damage',None)
             self._forget_target(w,out,group['plane_id'])
             self._service(w,out,group,True)
 
@@ -969,9 +1024,6 @@ class AirWing(object):
                                     [self.threat['plane_id'],False]))
         self.threat = target
         if target:
-            # Count time in contact, not time since this patrol spawned. A
-            # brief crossing or a switch of targets cannot cause an instant loss.
-            self.patrol['next_loss'] = self.clock + 4.*vitality_factor(target)
             out.append(w.method('Avatar','notifyStartAttackPlane',[target['index'],key,1]))
             if target['kind']!='Fighter':
                 out.append(w.method('Avatar','receive_squadronUpdatePassiveAura',
@@ -1083,51 +1135,38 @@ class AirWing(object):
         self._threat(w,out,target if target and _distance(end,target['pos'])<=18. else None)
         if self._defend(w,out,dt):
             return
-        if self.threat and self.clock>=patrol['next_loss']:
+        if self.threat and self._fighter_losses(patrol,target,dt):
             self._threat(w,out,None)
             self.float_loss(w,out,target,patrol['plane_id'],BY_FIGHTER,'float')
 
     def _defend(self,w,out,dt):
         patrol = self.patrol
-        if self.ship_contacts:
-            params = patrol.get('params') or FLIGHT_DATA['planes'].get(str(patrol['icon']),{})
-            vitality = params.get('vitality',0.)
-            if not vitality:
-                return False
-            damage = Counter()
-            for identity,ship in sorted(self.ship_contacts().items()):
-                active = ship['alive'] and ship['team']==0 and (identity!=self.owner or self.aa)
-                if active:
-                    gap = _distance(patrol['pos'],ship['position'])
-                    for aura in ship['aa']:
-                        if gap<=aura['range']:
-                            if identity!=self.owner:
-                                factor = self.ai_aa_multiplier
-                            else:
-                                factor = self.instruction_aa*(max(1.,self.aa_factor) if aura['defensive'] else 1.)
-                                if self.aa_goal==patrol['plane_id']:
-                                    factor *= aura.get('manual',1.)
-                            damage[identity] += dt*aura['strength']*factor/vitality
-            for identity in _aa_attrition(patrol,damage):
-                self._patrol_loss(w,out,identity)
-                if self.patrol is None:
-                    return True
+        params = patrol.get('params') or FLIGHT_DATA['planes'].get(str(patrol['icon']),{})
+        vitality = params.get('vitality',0.)
+        if not vitality:
             return False
-        gap = _distance(patrol['pos'],self.position)
-        if self.aa and gap<self._aa_radius(self.owner):
-            factor = self.skills.get(1,{}).get('airDefenceEfficiencyCoefficient',1.)
-            if self.aa_goal==patrol['plane_id'] and 27 in self.skills:
-                zones = [a for a in self.aa_components if gap<=a['range']]
-                total = sum(a['strength'] for a in zones)
-                if total:
-                    factor *= sum(a['strength']*a.get('manual',1.) for a in zones)/total
-            patrol['exposure'] += dt*max(1.,self.aa_factor)*self.instruction_aa*factor
-            if patrol['exposure']>=4.:
-                patrol['exposure'] -= 4.
-                self._patrol_loss(w,out,self.owner)
-                return self.patrol is None
-        else:
-            patrol['exposure'] = 0.
+        ships = self.ship_contacts() if self.ship_contacts else {
+            self.owner:dict(position=self.position,alive=True,team=0,aa=self.aa_components)}
+        damage = Counter()
+        for identity,ship in sorted(ships.items()):
+            if not ship['alive'] or ship['team']!=0 or identity==self.owner and not self.aa:
+                continue
+            gap = _distance(patrol['pos'],ship['position'])
+            own = identity==self.owner
+            selected = own and self.aa_goal==patrol['plane_id']
+            scale = self.instruction_aa if own else self.ai_aa_multiplier
+            defense = self.aa_factor if own else 1.
+            power = sum(aura_strength(a,gap,selected,defense) for a in ship['aa'])
+            damage[identity] = dt*power*scale/vitality
+        # Publish a new lock before a first, potentially lethal AA tick.
+        # _end_patrol clears the slots before removing the aircraft.
+        attackers = aa_losses(patrol,damage,self.combat_rng)
+        if attackers:
+            self.sync_defense(w,out)
+        for identity in attackers:
+            self._patrol_loss(w,out,identity)
+            if self.patrol is None:
+                return True
         return False
 
     def _opposition(self,w,out,dt):
@@ -1139,24 +1178,19 @@ class AirWing(object):
         if not self.enemy_position:
             return
         if self.patrol is None and self.clock >= self.patrol_at:
-            fighter = next(g for g in self.groups if g['kind']=='Fighter')
+            fighter = next((g for g in self.groups if g['kind']=='Fighter'),None)
+            if fighter is None:
+                return
+            patrol_params = FLIGHT_DATA['planes'][str(fighter['icon'])]
             pos = shift(self.enemy_position,0.,25.,0.,fighter['height'])
             self.patrol = dict(plane_id=(1<<32)|self.enemy_id,icon=fighter['icon'],
                                pos=pos, yaw=0., team=1, loaded=False, count=3, kind='Fighter',
-                               sample=self.clock, exposure=0.,
+                               sample=self.clock, exposure=0.,params=patrol_params,ammo=patrol_params['ammo'],
                                height=fighter['height'],published=self.can_see_patrol is None)
             _active(w,out,self.patrol,True)
             _path(w,out,self.patrol,shift(pos,0.,3.,0.,fighter['height']),.3)
         patrol = self.patrol
         flying = [g for g in self.groups if g['state']==FLY and g['count']]
-        for g in flying if not self.ship_contacts else []:
-            if _distance(g['pos'],self.enemy_position) < self._aa_radius(self.enemy_id):
-                g['exposure'] += dt*self.ai_aa_multiplier/vitality_factor(g)
-                if g['exposure'] >= 5.:
-                    g['exposure'] -= 5.
-                    self._air_loss(w,out,g,self.enemy_id)
-            else:
-                g['exposure'] = max(0.,g['exposure']-dt)
         if not patrol or self.clock - patrol['sample'] < SAMPLE_INTERVAL:
             return
         delta = self.clock - patrol['sample']
@@ -1180,17 +1214,22 @@ class AirWing(object):
                 self._patrol_loss(w,out,target['plane_id'],losses)
                 if not self.patrol:
                     return
-        if self.threat and self.clock>=patrol['next_loss']:
-            guarded = any(g.get('intercept') and _distance(end,g['pos'])<25. for g in flying)
-            patrol['next_loss'] = self.clock + (7. if guarded else 6.)*vitality_factor(target)
-            if not guarded:
+        if self.threat:
+            seconds = min(.5,delta,patrol['ammo'])
+            patrol['ammo'] -= seconds
+            for unused in xrange(self._fighter_losses(patrol,target,seconds)):
                 self._air_loss(w,out,target,patrol['plane_id'])
+            if not patrol['ammo']:
+                self._end_patrol(w,out)
 
     def _fleet_aa(self,w,out,dt):
         flying = [g for g in self.groups if g['state']==FLY and g['count']]
         flying.extend(c.group for c in self.catapults if c.group['state']==FLY)
         damage = dict((g['plane_id'],Counter()) for g in flying)
-        for identity,ship in sorted(self.ship_contacts().items()):
+        ships = self.ship_contacts() if self.ship_contacts else {
+            self.enemy_id:dict(position=self.enemy_position,alive=self.enemy_position is not None,
+                               team=1,aa=self.enemy_aa)}
+        for identity,ship in sorted(ships.items()):
             if not ship['alive'] or ship['team']!=1:
                 continue
             for aura in ship['aa']:
@@ -1206,15 +1245,11 @@ class AirWing(object):
                 if vitality:
                     damage[group['plane_id']][identity] += dt*aura['strength']*self.ai_aa_multiplier/vitality
         for group in flying:
-            ledger = group.get('aa_credit')
-            if ledger and self.aircraft_recovery:
-                recovery = max(0.,1.-dt*self.aircraft_recovery*group['count']/sum(ledger.values())) if any(ledger.values()) else 0.
-                for identity in ledger:
-                    ledger[identity] *= recovery
+            recover(group,dt*self.aircraft_recovery)
             if self.aircraft_health_factor!=1.:
                 for identity in damage[group['plane_id']]:
                     damage[group['plane_id']][identity] /= self.aircraft_health_factor
-            for identity in _aa_attrition(group,damage[group['plane_id']]):
+            for identity in aa_losses(group,damage[group['plane_id']],self.combat_rng):
                 if group['state']!=FLY:
                     break
                 if self.catapult and 'route' not in group:
@@ -1247,25 +1282,47 @@ class AirWing(object):
             return True
         if not group.get('intercept'):
             group['intercept'] = patrol['plane_id']
-            group['next_air'] = self.clock + 1.5*vitality_factor(patrol)/fighter_factor(group,patrol)
             out += [w.method('Avatar','receive_targetID',[group['plane_id'],patrol['plane_id'],False]),
                     w.method('Avatar','receive_squadronFormation',[group['plane_id'],FORM_FIGHT]),
                     w.method('Avatar','receive_squadronAttackPlaneState',
-                        [group['index'],group['params']['ammo']*.12,group['ammo']])]
+                        [group['index'],1.,group['ammo']])]
+            return True
+        seconds = min(dt,group['ammo'])
         if self.fleet_air:
-            losses = _return_fire(patrol,group,dt)
+            losses = _return_fire(patrol,group,seconds)
             if losses:
                 self.fleet_air.loss(out,group,patrol['plane_id'],losses)
                 if group['state']!=FLY:
                     return True
-        if self.clock>=group['next_air']:
-            group['next_air'] = self.clock + 2.*vitality_factor(patrol)/fighter_factor(group,patrol)
-            cost = group['params']['ammo']/self.skills.get(11,{}).get('fightersAmmunitionCoefficient',1.)
-            self._spend(w,out,group,cost*.18,cost*.09)
-            self._engagement_loss(w,out,patrol,group['plane_id'])
-            if group['ammo']<=0.:
-                self._recall(w,out,group)
+        # The client interpolates rate 1. Publish the resulting balance on
+        # disengagement, as for the initial state, not on every movement sample.
+        group['spent'] = True
+        group['ammo'] -= seconds
+        count = self._fighter_losses(group,patrol,seconds)
+        if count:
+            self._engagement_loss(w,out,patrol,group['plane_id'],count)
+        if group['ammo']<=0.:
+            self._recall(w,out,group)
         return True
+
+    @staticmethod
+    def _release_window(group,manual,yaw,velocity,eta):
+        params = group['params']
+        offset = (params.get('aimedDrop') if manual else None) or params['drop']
+        approach = max(0.,params['entry'][manual]-offset)
+        along = velocity[0]*math.sin(yaw)+velocity[1]*math.cos(yaw)
+        fall = (params.get('manual') if manual else None) or params['delay']
+        return release_window(group['kind']=='Bomber',manual,approach,
+                              params.get('baseAttack',params['attack'])*SCALE,along,eta,
+                              fall,params['releaseTime'][manual])
+
+    @staticmethod
+    def _approach_time(group,manual,yaw,velocity,eta,marker):
+        params = group['params']
+        drop = (params.get('aimedDrop') if manual else None) or params['drop']
+        along = velocity[0]*math.sin(yaw)+velocity[1]*math.cos(yaw)
+        speed = params.get('baseAttack',params['attack'])*SCALE
+        return approach_time(manual,marker,params['entry'][manual]-drop,speed,along,eta)
 
     def _lead(self,group,goal):
         # A user angle points from the goal back towards the approach.
@@ -1301,20 +1358,23 @@ class AirWing(object):
             yaw = group.setdefault('bearing',direction(group['pos'],target))
         if not manual:
             vx,vz = ship['velocity']
-            travel = max(0.,params['entry'][0]-offset)/(params['attack']*SCALE)
-            lead = delay+travel
-            if not torpedo:
-                lead += params['releaseTime'][0]+params['interval'][0]*((group['count']-1)//2)
+            marker,window = self._release_window(group,False,yaw,(vx,vz),delay)
+            travel = self._approach_time(group,False,yaw,(vx,vz),delay,marker)
+            if torpedo:
+                lead = delay+travel+window
+            else:
+                lead = travel+window+1./7.
+                lead += params['interval'][0]*((group['count']-1)//2)
             target = self._inside_map((target[0]+vx*lead,0.,target[2]+vz*lead))
         return shift(target,yaw,-offset),target,yaw,delay
 
-    def _prime(self,w,out,group):
-        """Leave an animation window between targeting and physical release.
+    def _disrupted(self,group):
+        if self.threat is group or group.get('attackers'):
+            return True
+        return bool(self.fleet_air and self.fleet_air.disrupts(group))
 
-        The 1219756 BombingPlaneAction only starts on an update with
-        hasBomb=False AND bombingPoints nonempty. Sending FORM_MOVE or
-        startBombing in that same batch can consume the points first.
-        """
+    def _prime(self,w,out,group):
+        """Announce the committed pattern once. Payload is still vulnerable."""
         release,target,yaw,delay = group['lock']
         s = group['strike']
         kind = group['kind']
@@ -1326,22 +1386,37 @@ class AirWing(object):
                   round(group['ammo'],4),round(duration,3))
             s.update(phase='strafe',until=self.clock+duration,last=self.clock)
             out += [w.method('Avatar','receive_squadronFormation',[key,FORM_STRAFE]),
+                    w.method('Avatar','receive_squadronNotify',[group['index'],START_ATTACK]),
                     w.method('Avatar','receive_squadronAttackPlaneState',
                              [group['index'],params['strafeCost'],group['ammo']])]
             return
-        group.update(loaded=False,spent=True)
+        group['spent'] = True
+        form = FORM_MANUAL if manual else FORM_DROP
+        out += [w.method('Avatar','receive_squadronFormation',[key,form]),
+                w.method('Avatar','receive_squadronNotify',[group['index'],START_ATTACK])]
         # The dive reticle locks at entry. Losing or gaining a fighter
         # during the final approach must not silently resize that ellipse.
-        disrupted = s.get('disrupted',self.threat is group or bool(group.get('attackers')))
+        disrupted = s['disrupted'] if 'disrupted' in s else self._disrupted(group)
         s['disrupted'] = disrupted
         if kind=='Dive':
-            points = _dive_pattern(target,yaw,params,manual,count,disrupted)
+            points = _dive_pattern(target,yaw,params,manual,count,disrupted,self.pattern_rng)
             out.append(w.method('Avatar','receive_prepareBombing',[key,disrupted,manual,points]))
         else:
-            points,s['aims'] = _torpedo_pattern(release,yaw,params,manual,count,disrupted)
+            points,s['aims'] = _torpedo_pattern(release,yaw,params,manual,count,disrupted,
+                self.pattern_rng,self.threat is group or bool(group.get('attackers')))
             out.append(w.method('Avatar','receive_startTorpedo',[key,disrupted,manual,points]))
-        out.append(w.method('Avatar','receive_bombDropped',[key]))
-        s.update(phase='dropping',points=points,until=self.clock+params['releaseTime'][manual])
+        form = FORM_MANUAL_EXIT if manual else FORM_EXIT
+        out.append(w.method('Avatar','receive_squadronFormation',[key,form]))
+        marker,window = s['window']
+        s.update(phase='dropping',points=points,aim_at=self.clock+marker,until=self.clock+window)
+
+    def _announce_target(self,w,out,group):
+        s = group['strike']
+        out.append(w.method('Avatar','receive_squadronDropBombs',
+                            [group['index'],s['locked_pos'],s['velocity']]))
+        if group['kind']=='Dive':
+            out.append(w.method('Avatar','receive_startBombing',[group['plane_id'],(0.,0.,0.)]))
+        del s['aim_at']
 
     def _release(self,w,out,group):
         release,target,yaw,delay = group['lock']
@@ -1350,21 +1425,20 @@ class AirWing(object):
         params,count = group['params'],group['count']
         points = s['points'][:count]
         interval = params['interval'][manual]
-        # The two vectors freeze the target marker, not the flight path.
-        # FinishBombingPlaneAction reads points on the formation transition.
-        form = FORM_MANUAL_EXIT if manual else FORM_EXIT
-        out.append(w.method('Avatar','receive_squadronFormation',[key,form]))
+        group['loaded'] = False
         if group['kind']=='Dive':
-            if len(points)!=len(s['points']):
-                out.append(w.method('Avatar','receive_prepareBombing',[key,s['disrupted'],manual,points]))
-            out.append(w.method('Avatar','receive_startBombing',[key,(0.,0.,0.)]))
             if self.effects:
-                damage = max(1,int(.245*s.get('target_full',self.enemy_full)/group['maximum']))
-                self.effects.drops(self.clock,self.owner,points,delay,damage,params['item'],interval)
+                item = FLIGHT_DATA['bombs'].get(str(params['item']))
+                damage = bomb_power(item,s.get('target_full',self.enemy_full),group['maximum'])
+                # The falling window has already elapsed since startBombing.
+                # Effects.drops adds 0.01 seconds before its first impact.
+                self.effects.drops(self.clock,self.owner,points,1./7.-.01,damage,params['item'],interval)
         elif self.effects:
             out += self.effects.trails(self.clock,self.owner,release,yaw,params['item'],
-                   params['speed']*SCALE,params['arming'],count,params['damage'],0.,'air',params['range'],points,s['aims'])
-        out.append(w.method('Avatar','receive_squadronDropBombs',[index,s['locked_pos'],s['velocity']]))
+                   params['speed']*SCALE,params['arming'],count,air_torpedo_power(params),0.,'air',
+                   params['range'],points,s['aims'][:count],air_params=params)
+        out += [w.method('Avatar','receive_bombDropped',[key]),
+                w.method('Avatar','receive_squadronNotify',[index,END_ATTACK])]
         print('ocean release',round(self.clock,2),index,group['kind'],count,'manual' if manual else 'auto')
         # Wait for the last plane, including a full update for short bursts.
         s.update(phase='exit',remaining=params['exitDistance'][manual],
@@ -1391,10 +1465,7 @@ class AirWing(object):
             self._spend(w,out,group,seconds*params['strafeCost'],params['strafeCost'])
             for patrol in self._opposing_groups():
                 exposure = _strafe_exposure(start,yaw,patrol['pos'],advance,seconds,params['area'])
-                defender = patrol.get('params') or FLIGHT_DATA['planes'].get(str(patrol['icon']),{})
-                vitality = defender.get('vitalityAir',0.)
-                if returning(patrol):
-                    vitality *= defender.get('returnHealth',1.)
+                vitality = _air_vitality(patrol)
                 if exposure and vitality>0.:
                     # Deterministic local attrition, rather than two guaranteed
                     # kills on a single contact. Keep fractional exposure on the
@@ -1417,6 +1488,8 @@ class AirWing(object):
             pos,_ = _advance(group,end,_distance(group['pos'],end)*fraction,
                              max(2.,params['height'][manual]*.4))
             _path(w,out,group,pos,min(dt,.5),yaw)
+            if 'aim_at' in s and self.clock+1.e-8>=s['aim_at']:
+                self._announce_target(w,out,group)
             if self.clock>=s['until']:
                 self._release(w,out,group)
             return
@@ -1430,8 +1503,16 @@ class AirWing(object):
             if self.clock>=s['until'] and not s['remaining']:
                 self._after_attack(w,out,group)
             return
-        # Locked final leg. The target and direction are immutable here.
-        pos,arrived = _advance(group,s['prime'],params['attack']*SCALE*dt,params['height'][manual])
+        # Keep the locked reticle and model offsets fixed. Interpolate the
+        # final leg over the fitted time without pausing at the pattern.
+        if 'prepare_at' in s:
+            remaining = s['prepare_at']-self.clock
+            length = _distance(group['pos'],s['prime'])
+            step = length*min(1.,dt/max(dt,remaining+dt))
+            pos,_ = _advance(group,s['prime'],step,params['height'][manual])
+            arrived = remaining<=1.e-8
+        else:
+            pos,arrived = _advance(group,s['prime'],params['attack']*SCALE*dt,params['height'][manual])
         if pos!=group['pos']:
             _path(w,out,group,pos,min(dt,.5),yaw)
         if arrived:
@@ -1450,8 +1531,7 @@ class AirWing(object):
         key,index = group['plane_id'],group['index']
         if not group.get('approaching'):
             group['approaching'] = True
-            out += [w.method('Avatar','receive_squadronFormation',[key,FORM_APPROACH]),
-                    w.method('Avatar','receive_squadronNotify',[index,START_ATTACK])]
+            out.append(w.method('Avatar','receive_squadronFormation',[key,FORM_APPROACH]))
         release,target,yaw,delay = plan
         manual = order['id']==ATTACK_GROUND
         params = group['params']
@@ -1470,14 +1550,20 @@ class AirWing(object):
         vx,vz = (0.,0.) if manual else ship['velocity']
         center = shift(release,yaw,-origin)
         prime = center
-        if group['kind']=='Bomber':
-            prime = shift(center,yaw,-min(_distance(entry,center),params['releaseTime'][manual]*rate))
+        window = None if fighter else self._release_window(group,manual,yaw,(vx,vz),delay)
+        if window:
+            travel = self._approach_time(group,manual,yaw,(vx,vz),delay,window[0])
+            if group['kind']=='Bomber' and travel>0.:
+                # Divide the existing segment in time, not by subtracting
+                # the payload window from the lock-to-pattern interval.
+                prime = shift(center,yaw,-_distance(entry,center)*window[1]/(travel+window[1]))
         group['strike'] = dict(phase='locked',manual=manual,prime=prime,center=center,
+                             window=window,
                              locked_pos=target if manual or group['kind']=='Dive' else ship['position'],
                              target_full=self.enemy_full if manual else ship['full'],
                              velocity=(0.,0.,0.) if manual else (vx,0.,vz))
         if group['kind']=='Dive':
-            disrupted = self.threat is group or bool(group.get('attackers'))
+            disrupted = self._disrupted(group)
             group['strike']['disrupted'] = disrupted
             # The native lock notice carries no coordinates. Send the
             # committed centre and approach angle to this order before
@@ -1485,15 +1571,25 @@ class AirWing(object):
             marker = '%d|%d|%.9g|%.9g|%.9g|%d' % (
                 key,order['uniqueID'],target[0],target[2],yaw-math.pi,int(disrupted))
             out.append(w.method('Avatar','onChatMessage',[0,'offline_dive','',marker]))
-        form = FORM_STRAFE_ENTRY if fighter else (FORM_MANUAL if manual else FORM_DROP)
-        out += [w.method('Avatar','receive_squadronNotify',[index,LOCK_ATTACK]),
-                w.method('Avatar','receive_squadronFormation',[key,form])]
+        if fighter:
+            out.append(w.method('Avatar','receive_squadronFormation',[key,FORM_STRAFE_ENTRY]))
+        out.append(w.method('Avatar','receive_squadronNotify',[index,LOCK_ATTACK]))
+        if window:
+            if travel>0.:
+                group['strike']['prepare_at'] = self.clock+travel
+            else:
+                self._prime(w,out,group)
 
     def _move(self, w, out, group):
         """Keep the scene path and minimap in sync, including idle orbits."""
         dt = self.clock - group['sample']
         route = group['route']
-        if dt < SAMPLE_INTERVAL:
+        strike = group.get('strike')
+        # Preparation and release can fall between movement samples.
+        due = strike and (
+            (strike['phase']=='locked' and 'prepare_at' in strike and self.clock+1.e-8>=strike['prepare_at'])
+            or (strike['phase']=='dropping' and self.clock+1.e-8>=strike.get('aim_at',strike['until'])))
+        if dt<=0. or dt < SAMPLE_INTERVAL and not due:
             return
         group['sample'] = self.clock
         if group['state'] == FLY:
@@ -1512,7 +1608,7 @@ class AirWing(object):
             holding = group['state'] == IN_LAND_QUEUE
             radius = 19. if holding else group['radius']
             angle = group['yaw']
-            yaw = (angle + dt * group['spin'] * .09 / radius) % (2 * math.pi)
+            yaw = (angle + dt * group['spin'] * SCALE / radius) % (2 * math.pi)
             x, y, z = group['pos']
             height = APPROACH_HEIGHT if holding else min(group['height'], y + dt * 3.)
             end = (x + radius * (math.cos(angle) - math.cos(yaw)), height,
@@ -1526,13 +1622,14 @@ class AirWing(object):
             return
         escort = order['id'] in (ESCORT_SHIP,FOLLOW_SHIP,ESCORT_PLANE,FOLLOW_PLANE)
         if order['id'] == LAND:
+            self._return_notice(w,out,group)
             target = _ahead(self.position, self.yaw, -APPROACH_DISTANCE, APPROACH_HEIGHT)
         elif goal['type'] == FRIEND_PLANE:
             friend = self._friend(goal['id'])
             if not friend:
                 self._finish_order(w,out,group,CANCELED)
                 return
-            target = friend['pos']
+            target = self._friend_position(friend)
         elif goal['type'] == OWN_SHIP:
             target = self.position
         elif goal['type'] in (ENEMY_SHIP,FRIEND_SHIP):
@@ -1585,7 +1682,9 @@ class AirWing(object):
                 self._pop(w, out, group, SUCCEEDED)
                 if stage == LAUNCHING:
                     group['sample'] = when
-                    group['fuel_until'] = when + group['params']['fuel']
+                    # The nominal fuel field is not a compulsory recall in RTS
+                    # carrier replays. A scenario can still set an explicit deadline.
+                    group['fuel_until'] = float('inf')
                     key = group['plane_id']
                     out.append(w.method('Avatar', 'receive_squadronFormation', [key, FORM_MOVE]))
                     out.append(w.method('Avatar', 'receive_updateMinimapSquadronPosition', [key, group['pos']]))
@@ -1607,7 +1706,7 @@ class AirWing(object):
                 self._opposition(w,out,min(.5,dt))
             elif self.patrol_spec and dt:
                 self._surface_patrol(w,out)
-            if self.ship_contacts and dt:
+            if (self.ship_contacts or self.enemy_aa) and dt:
                 self._fleet_aa(w,out,min(.5,dt))
             self._sync_patrol_visibility(w,out)
         for group in self.groups:

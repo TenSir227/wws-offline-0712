@@ -198,7 +198,8 @@ class Duel(object):
         self.hit_counts, self.breakdown = Counter(),Counter()
         self.air.effects = self.effects
         self.air.enemy_full = self.enemy_full
-        self.air.configure_defense(ship['auras'],bot['auras'],bot['consumables'].get(FIGHTER),ship['aa'])
+        self.air.configure_defense(ship['auras'],bot['auras'],bot['consumables'].get(FIGHTER),
+                                   ship['aa'],bot['aa'])
         self.damage = 0
         self.stats = dict(received=0, restored=0, mainHits=0, torpedoHits=0, bombHits=0, airDamage=0,
                           sorties=0, planesDown=0, planesLost=0, fires=0, fireDamage=0,

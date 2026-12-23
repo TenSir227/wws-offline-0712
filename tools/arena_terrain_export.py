@@ -30,7 +30,7 @@ def require(condition, detail):
         raise ValueError(detail)
 
 
-def resources(client, name):
+def resources(client, name, select=None):
     package = 'spaces_'+name
     with open(os.path.join(client,'bin','1219756','idx',package+'.idx'),'rb') as stream:
         index = stream.read()
@@ -45,13 +45,16 @@ def resources(client, name):
         for pos in range(16+files_at,16+files_at+48*count,48):
             key,_,offset,compression,_,size,crc,length = struct.unpack_from('<3Q4IQ',index,pos)
             name,parent = table[key]
-            if name!='space.settings' and not CHUNK_FILE.match(name):
+            if select is None and name!='space.settings' and not CHUNK_FILE.match(name):
                 continue
             parts = [name]
             while parent in table:
                 folder,parent = table[parent]
                 parts.insert(0,folder)
-            if len(parts)!=3 or parts[0]!='spaces':
+            if select is None:
+                if len(parts)!=3 or parts[0]!='spaces':
+                    continue
+            elif not select(parts):
                 continue
             require(compression in (0,5),'Unexpected compression '+name)
             stream.seek(offset)
@@ -59,7 +62,7 @@ def resources(client, name):
             if compression:
                 raw = zlib.decompress(raw,-15)
             require(len(raw)==length and zlib.crc32(raw)&0xffffffff==crc,'Resource CRC mismatch '+name)
-            yield '/'.join(parts[:2]),name,raw
+            yield '/'.join(parts[:-1]),name,raw
 
 
 def paeth(left, above, corner):
@@ -132,7 +135,54 @@ def heights(contents):
     require(min(samples)>=minimum*1000-3 and max(samples)<=maximum*1000+3,'Height data disagrees with native range')
     # A tenth of a world unit is adequate for the shoreline. The seabed
     # below two units cannot affect any of the offline contact queries.
-    return [max(-20,int(round(sample/100.))) for sample in samples]
+    # Match the original Python 2 export on ties, including on Python 3.
+    return [decimetres(sample) for sample in samples]
+
+
+def decimetres(sample):
+    rounded = (abs(sample)+50)//100
+    return max(-20,-rounded if sample<0 else rounded)
+
+
+def air_waterline(samples,cells):
+    """Keep exact corners at supported torpedo depths (-1 to 0).
+    Homogeneous cells far from the boundary need only their sign.
+    """
+    n = cells+1
+    require(len(samples)==n*n,'Incorrect shoreline dimensions')
+    signs = bytearray(2 if h>=0 else (1 if h>=-1000 else 0) for h in samples)
+    result = array('i',(1 if h else -20000 for h in signs))
+    require(result.itemsize==4,'Expected a 32-bit C int')
+    for z in range(cells):
+        for i in range(z*n,z*n+cells):
+            j = i+n
+            if signs[i]!=1 and signs[i]==signs[i+1]==signs[j]==signs[j+1]:
+                continue
+            for k in (i,i+1,j,j+1):
+                # The -20 floor is an empirical fit to recorded shore stops.
+                result[k] = max(-20000,samples[k])
+    if sys.byteorder!='little':
+        result.byteswap()
+    raw = result.tobytes() if hasattr(result,'tobytes') else result.tostring()
+    return base64.b64encode(zlib.compress(raw,6)).decode('ascii')
+
+
+def air_tile(contents):
+    with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+        raw = archive.read('terrain2/heights')
+    magic,n,h,_,version,minimum,maximum,_,codec = struct.unpack_from('<4s4I2fI4s',raw)
+    require((magic,h,version,codec)==(b'hmp\0',n,4,b'gnpq') and n in (133,261),
+            'Unexpected full-resolution terrain header')
+    if maximum<-1.01:
+        return None
+    values = png_rgba(raw[36:],n)
+    require(min(values)>=minimum*1000-3 and max(values)<=maximum*1000+3,'Native heights out of range')
+    # The full grid carries two extra border vertices on every side.
+    cells = n-5
+    grid = [values[j*n+i] for j in range(2,n-2) for i in range(2,n-2)]
+    if max(grid)<-1000:
+        return None
+    return [cells,air_waterline(grid,cells)]
 
 
 def signed_hex(value):
@@ -140,8 +190,10 @@ def signed_hex(value):
     return number if number<0x8000 else number-0x10000
 
 
-def build(client,package):
+def build(client,package,air_coast=False,air_rocks=False):
+    air_coast = air_coast or air_rocks
     map_name,settings,tiles = None,None,{}
+    coast = {}
     for path,name,raw in resources(client,package):
         if map_name is None:
             map_name = path
@@ -151,6 +203,10 @@ def build(client,package):
         else:
             x,z = map(signed_hex,CHUNK_FILE.match(name).groups())
             tiles[x,z] = heights(raw)
+            if air_coast:
+                tile = air_tile(raw)
+                if tile is not None:
+                    coast['%d,%d'%(x,z)] = tile
     require(settings is not None and tiles,'Missing terrain in '+package)
     bounds = settings.find('bounds')
     minx,minz,maxx,maxz = [int(bounds.get(k,bounds.findtext(k))) for k in ('minX','minY','maxX','maxY')]
@@ -167,17 +223,28 @@ def build(client,package):
     if sys.byteorder!='little':
         flat.byteswap()
     binary = flat.tobytes() if hasattr(flat,'tobytes') else flat.tostring()
-    return map_name,dict(bounds=[minx*CHUNK_SIZE,minz*CHUNK_SIZE,(maxx+1)*CHUNK_SIZE,(maxz+1)*CHUNK_SIZE],
+    row = dict(bounds=[minx*CHUNK_SIZE,minz*CHUNK_SIZE,(maxx+1)*CHUNK_SIZE,(maxz+1)*CHUNK_SIZE],
                      shape=[width,height],step=float(CHUNK_SIZE)/CELLS,
                      grid=base64.b64encode(zlib.compress(binary,9)).decode('ascii'),
                      nativeTerrainEnabled=settings.findtext('terrain/enabled','').strip()=='true')
+    if air_coast:
+        row['airCoast'] = coast
+    if air_rocks:
+        from arena_rock_export import build_rocks
+        row['airRocks'] = build_rocks(client,package,map_name,resources,row['bounds'])
+    return map_name,row
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output',nargs='?',default=os.path.join(ROOT,'server','data','arena_terrain.json'))
+    parser.add_argument('--air-coast',action='store_true',help='add full-resolution air torpedo intersections')
+    parser.add_argument('--air-rocks',action='store_true',help='also trace air torpedoes against shoreline rocks (implies --air-coast)')
+    args = parser.parse_args()
     client = os.path.join(ROOT,'server','client')
-    output = sys.argv[1] if len(sys.argv)>1 else os.path.join(ROOT,'server','data','arena_terrain.json')
-    maps = dict(build(client,name) for name in PACKAGES)
-    with open(output,'w') as stream:
+    maps = dict(build(client,name,args.air_coast,args.air_rocks) for name in PACKAGES)
+    with open(args.output,'w') as stream:
         json.dump(dict(version=1,maps=maps),stream,separators=(',',':'),sort_keys=True)
         stream.write('\n')
     print('Exported terrain for '+', '.join(sorted(maps)))

@@ -789,7 +789,12 @@ class Arena(object):
                 self.remaining=DURATION
                 self.duel.start_batteries()
                 self.battle_started_unix=time.time()
-                out=self.enter('running',wire=self.battle_clock(DURATION,BATTLE_STARTED))
+                opening=self.battle_clock(DURATION,BATTLE_STARTED)
+                opening+=self.air.opening_service(self.w)
+                if self.air.fleet_air:
+                    for wing in self.air.fleet_air.npcs:
+                        wing.opening_service(self.air.fleet_air.view)
+                out=self.enter('running',wire=opening)
                 self.battle_started=self.at
                 return out
             if left!=self.remaining:

@@ -21,6 +21,7 @@ def main():
     else:
         print('SKIP: No .git directory in this copy, cannot check the Git index.', flush=True)
     run('Synthetic gunnery tests', sys.executable, '-B', 'tests/test_public_math.py')
+    run('Synthetic carrier tests', sys.executable, '-B', 'tests/test_public_air.py')
     run('Compile Windows helpers', 'powershell.exe', '-NoProfile', '-File', 'tools/build_network.ps1')
     options = ['--offline'] if args.offline else []
     run('Rust tests', 'cargo', 'test', '--locked', '--manifest-path', 'server/Cargo.toml', *options)

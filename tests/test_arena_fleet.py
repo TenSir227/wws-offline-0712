@@ -180,6 +180,7 @@ class FleetController(unittest.TestCase):
         d.fleet.ships[2002].ship=dict(d.fleet.ships[2002].ship,
                                     aa=[dict(range=100.,strength=g['params']['vitality']/5.,defensive=False)])
         before=g['count']
+        g['aa_threshold']=1.
         a._fleet_aa(d.w,[],5.)
         self.assertEqual(g['count'],before-1)
         self.assertEqual(a.plane_loss_attackers[(2002,g['kind'],BY_SHIP)],1)
@@ -197,6 +198,7 @@ class FleetController(unittest.TestCase):
             d.fleet.ships[BOT].ship = dict(d.fleet.ships[BOT].ship,aa=[])
             d.fleet.ships[2002].ship = dict(d.fleet.ships[2002].ship,
                 aa=[dict(range=100.,strength=g['params']['vitality']/10.,defensive=False)])
+            g['aa_threshold']=1.
             a._fleet_aa(d.w,[],1.)
             credits.append(g['aa_credit'][2002])
         for actual,expected in zip(credits,(.025,.05,.1,.15,.2)):
@@ -212,6 +214,7 @@ class FleetController(unittest.TestCase):
         d.fleet.ships[2002].ship=dict(d.fleet.ships[2002].ship,aa=[
             dict(range=100.,strength=1.,defensive=False),dict(range=30.,strength=4.,defensive=False)])
         count=g['count']
+        g['aa_threshold']=1.
         a._fleet_aa(d.w,[],10.)
         self.assertEqual(g['count'],count)
         g['pos']=(120.,20.,-100.)
@@ -230,6 +233,7 @@ class FleetController(unittest.TestCase):
         d.fleet.ships[2002].ship=dict(d.fleet.ships[2002].ship,
                                     aa=[dict(range=100.,strength=4.,defensive=False)])
         count=first['count']+second['count']
+        first['aa_threshold']=second['aa_threshold']=1.
         a._fleet_aa(d.w,[],5.)
         self.assertEqual(first['count']+second['count'],count-1)
 

@@ -61,6 +61,7 @@ def aura_profiles(part):
         guns=[part[m] for m in zone['guns']]
         result.append(dict(range=guns[0]['antiAirAuraDistance'],
                            strength=sum(g.get('antiAirAuraStrength',0.) for g in guns),
+                           selected=zone.get('selectedTargetCoeff',1.),
                            defensive=bool(zone.get('enableDispersion'))))
     return result
 
@@ -122,7 +123,9 @@ def export(params):
                 speed=item.get('speed', 0.), arming=item.get('armingTime', 0.),
                 range=item.get('maxDist', 0.), fuel=obj.get('fuelTime',180.),
                 service=obj.get('prepareTime',1.), penalty=obj.get('deathPenalty',1.),
+                exitPenalty=obj.get('outOfAttackPlanePenalty',0),
                 move=obj.get('speedMove',150.), loaded=obj.get('speedMoveWithBomb',140.),
+                landingSpeed=obj.get('speedLanding',0.),
                 attack=obj.get('speedAttack',140.), escort=obj.get('speedEscort',145.),
                 entry=variants('StartPointDistance',40.), height=variants('AttackPointHeight',10.),
                 releaseTime=variants('DropPointTime',.7), interval=variants('Delay',.01),
@@ -143,6 +146,10 @@ def export(params):
                 # 1219756 AttackRadiusDrawer scales the displayed ellipse
                 # separately for attacks on a ship and a point.
                 outer = item['outterSalvoSize']
+                inner = item.get('innerSalvoSize')
+                if inner and all(outer):
+                    plane['innerRatio'] = [float(x)/y for x,y in zip(inner,outer)]
+                    plane['innerFraction'] = item.get('innerBombsPercentage',0.)/100.
                 plane['ellipse'] = [[size*coef for size,coef in zip(outer,obj[field])]
                                     for field in ('bombSalvoCoef','bombSalvoCoefGround')]
                 plane['disruptedEllipse'] = [[size*coef for size,coef in zip(outer,obj[field])]
@@ -150,10 +157,18 @@ def export(params):
             elif info['species']=='Bomber':
                 # ShipParams.getTorpedoDamage, also used by the port for aircraft.
                 plane.update(damage=int(round(item['alphaDamage']/3.+item['damage'])),
+                             torpedoAlpha=item['alphaDamage'],torpedoSplash=item['damage'],
                              spread=[obj['torpedoSpreading'],obj['torpedoSpreadingGround']],
                              disruptedSpread=[obj['torpedoSpreadingDefense'],obj['torpedoSpreadingGroundDefense']],
                              aimDistance=obj['torpedoAimDist'], depth=item['depth'],
+                             defenseSpeed=obj.get('speedDefense',obj['speedAttack']),
                              formation=obj['formationAttack'][0][0])
+                if item.get('ignoreClasses'):
+                    plane['ignoreClasses'] = list(item['ignoreClasses'])
+                # PGPT704 retains its physical depth. Both preparation and
+                # trail records in 1219756 use the standard aircraft depth.
+                if item.get('isDeepWater') and item.get('index')=='PGPT704':
+                    plane['trailDepth'] = .14
         if info.get('type') != 'Ship':
             continue
         active = {}

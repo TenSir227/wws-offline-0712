@@ -11,10 +11,10 @@ import unittest
 import zlib
 
 from test_arena_duel import HAKURYU, MIDWAY, cell, raw
-from test_arena_orders import order
+from test_arena_orders import order, FixedDrop
 from arena_air import (ASSIGN_ORDER, CHANGE_GOAL, CANCEL_ALL, ATTACK_SHIP, ATTACK_GROUND,
                        ESCORT_PLANE, FRIEND_PLANE, POINT, LAND, LAUNCH, LAUNCHING,
-                       PREPARING, READY)
+                       FLY, IN_LAND_QUEUE, LANDING, PREPARING, READY)
 from arena_afterbattle import FIELDS
 from arena_consumables import CONTROL
 from arena_effects import BOT, PLAYER, BOMB
@@ -112,7 +112,12 @@ class Session(unittest.TestCase):
         self.assertEqual(self.tick(9.)['wireMessages'],a.battle_clock(1))
         self.assertEqual(a.duel.clock,0.)
         start = self.tick(1.)
-        self.assertEqual(start['wireMessages'],a.battle_clock(port_arena.DURATION,port_arena.BATTLE_STARTED))
+        clock = a.battle_clock(port_arena.DURATION,port_arena.BATTLE_STARTED)
+        self.assertEqual(start['wireMessages'][:len(clock)],clock)
+        self.assertEqual(len(start['wireMessages'])-len(clock),len(a.air.groups))
+        self.assertTrue(all(g['state']==PREPARING for g in a.air.groups))
+        a.air.pattern_rng.seed(712)
+        a.air.combat_rng.seed(712)
         self.assertEqual(a.phase,'running')
         a.duel.secondaries.guns = {PLAYER:[],BOT:[]}
         self.assertEqual(a.battle_started,self.clock.now)
@@ -228,21 +233,27 @@ class Session(unittest.TestCase):
         a = self.arena
         escort = order(0,ESCORT_PLANE,FRIEND_PLANE,a.air.groups[3]['plane_id'])
         for index in (3,0,4,5,6,7):
-            self.assertTrue(self.send(ASSIGN_ORDER,order(index,ATTACK_SHIP) if index else escort))
-        self.advance(115.)
-        # The actual deck catches only part of the first two bomb patterns.
-        # Send the rearmed torpedo flights back for a second pass.
-        self.assertEqual((d.stats['sorties'],d.stats['bombHits']),(6,2))
-        self.assertGreater(d.enemy_hp,0)
-        for index in (3,4):
-            self.assertTrue(self.send(ASSIGN_ORDER,order(index,ATTACK_SHIP)))
-        # An NPC salvo can now light the deck between the two departures.
-        # Use the same repair command as the player and verify that both
-        # groups actually take off, including when one was queued by fire.
-        for _ in xrange(65*8):
-            if a.air.deck_closed and a.air.sorties<8:
+            reply = self.send(ASSIGN_ORDER,order(index,ATTACK_SHIP) if index else escort)
+            self.assertEqual([raw(m) for m in reply['wireMessages'] if m['id']==93],
+                             [struct.pack('<BBB',index,ATTACK_SHIP if index else ESCORT_PLANE,1)])
+        # Reissue strikes as groups actually return. Count deck state packets
+        # independently from the report, including launches delayed by fire.
+        launches = []
+        for step in xrange(400*8):
+            if a.air.deck_closed and a.air.sorties<10:
                 self.send(21,cell('b',CONTROL))
-            self.tick(.125)
+            if step>=110*8 and step%16==0:
+                for group in a.air.groups[3:]:
+                    if group['state'] in (PREPARING,READY) and 'order' not in group and group['loaded']:
+                        idx = group['index']
+                        reply = self.send(ASSIGN_ORDER,order(idx,ATTACK_SHIP))
+                        self.assertEqual([raw(m) for m in reply['wireMessages'] if m['id']==93],
+                                         [struct.pack('<BBB',idx,ATTACK_SHIP,1)])
+                        launches.extend(ord(raw(m)[0]) for m in reply['wireMessages']
+                                        if m['id']==84 and ord(raw(m)[1])==LAUNCHING)
+            reply = self.tick(.125)
+            launches.extend(ord(raw(m)[0]) for m in reply.get('wireMessages',())
+                            if m['id']==84 and ord(raw(m)[1])==LAUNCHING)
             if a.phase!='running':
                 break
         self.assertEqual((a.phase,d.outcome),('finished','win'))
@@ -250,7 +261,10 @@ class Session(unittest.TestCase):
         self.assertEqual(report['airDamage']+report['fireDamage']+report['floodDamage'],
                          d.enemy_full+d.enemy_repair.restored)
         self.assertEqual(report['damage'],report['airDamage']+report['fireDamage']+report['floodDamage'])
-        self.assertEqual(report['sorties'],8)
+        self.assertEqual(set(launches[:6]),set((0,3,4,5,6,7)))
+        self.assertGreaterEqual(len(launches),8)
+        self.assertEqual(report['sorties'],len(launches))
+        self.assertLessEqual(d.stats['bombHits'],d.shots['bomb'])
         self.assertGreaterEqual(report['planesDown'],3)
         self.assertEqual(report['planesDown'],a.air.down)
         for field in ('bombHits','torpedoHits','planesLost','credits','xp','crewXP','freeXP'):
@@ -530,6 +544,9 @@ class Session(unittest.TestCase):
     def replay(self,manual):
         """Only times, command IDs and scene coordinates from one UI-test run."""
         d = self.play()
+        # The recorded commands assume all aircraft survive to release.
+        d.air.enemy_aa = ()
+        d.air.patrol_at = 999.
         with open(os.path.join(os.path.dirname(__file__),'fixtures','hakuryu_orders.json'),'rb') as f:
             inputs = json.load(f)
         self.assertEqual(len(inputs),47)
@@ -568,21 +585,24 @@ class Session(unittest.TestCase):
 
     def test_bombing_animation_precedes_release_and_delayed_impacts(self):
         d = self.play()
+        d.air.enemy_aa = ()
         d.air.patrol_at = 999.
         key = d.air.groups[6]['plane_id']
         self.assertTrue(self.send(ASSIGN_ORDER,order(6,ATTACK_SHIP)))
-        self.advance(35.,lambda:d.air.groups[6]['spent'])
+        self.advance(35.+d.air.groups[6]['ready_at'],lambda:d.air.groups[6]['spent'])
         self.assertEqual(d.shots['bomb'],0)
         self.assertEqual(d.damage,0)
-        self.assertFalse(d.air.groups[6]['loaded'])
-        self.assertEqual([m for _,m,_ in self.log if m in (148,113,130,133)],[148,113])
+        self.assertTrue(d.air.groups[6]['loaded'])
+        self.assertEqual([m for _,m,_ in self.log if m in (148,113,130,133)],[148])
         self.advance(5.,lambda:d.shots['bomb'])
         self.assertEqual(d.shots['bomb'],4)
         self.assertEqual(d.damage,0)
         stages = [(t,m) for t,m,buf in self.log if m in (148,113,130,133)]
-        self.assertEqual([m for t,m in stages],[148,113,130,133])
-        self.assertGreater(stages[2][0],stages[1][0])
-        self.assertGreaterEqual(stages[2][0]-stages[1][0],d.air.groups[6]['params']['releaseTime'][0])
+        self.assertEqual([m for t,m in stages],[148,133,130,113])
+        self.assertGreater(stages[1][0],stages[0][0])
+        self.assertEqual(stages[2][0],stages[1][0])
+        self.assertAlmostEqual(stages[3][0]-stages[2][0],d.air.groups[6]['params']['delay'],delta=.13)
+        self.assertFalse(d.air.groups[6]['loaded'])
         self.advance(2.)
         self.assertEqual([struct.unpack('<qI',buf)[1] for _,m,buf in self.log if m==125 and
                           struct.unpack_from('<q',buf)[0]==key],[3,1,9,13,3])
@@ -590,27 +610,28 @@ class Session(unittest.TestCase):
         index,x,y,z,vx,vy,vz = struct.unpack('<B6f',drop)
         self.assertEqual((index,y,vy),(6,0.,0.))
         self.assertTrue(0.<abs(vx)+abs(vz)<5.)
-        # The moving target clears all four fixed pattern points. Timing
-        # of a damaging drop is checked separately on a stationary hull.
-        self.assertEqual(d.stats['bombHits'],0)
+        # Random points can catch a moving target. Account for each result
+        # rather than requiring a miss on a particular set of offsets.
+        self.assertLessEqual(d.stats['bombHits'],d.shots['bomb'])
         self.assertEqual(d.stats['airDamage']+d.stats['fireDamage'],d.damage)
-        self.assertEqual(d.damage,0)
-        ribbons = [(t,ord(buf)) for t,m,buf in self.log if m==79]
-        self.assertFalse(ribbons)
-        self.assertEqual(d.stats['fires'],0)
+        self.assertEqual(d.enemy_full-d.enemy_hp+d.enemy_repair.restored,d.damage)
         self.assertEqual(d.air.groups[6]['route'][0]['id'],LAND)
 
     def test_manual_dive_hits_only_on_target_and_can_be_reloaded(self):
         d = self.play()
         # A stationary contact lets this test isolate the manually selected point.
         d._steer_bot = lambda:None
+        d.air.enemy_aa = ()
+        d.next_bot = 999.
+        rng = d.air.pattern_rng
+        d.air.pattern_rng = FixedDrop(.9,[(0.,.0625),(.5,.0625),(0.,.81),(.5,.81)])
         d.air.patrol_at = 999.
         group = d.air.groups[7]
         x,y,z = d.bot.position
         self.send(ASSIGN_ORDER,order(7,ATTACK_GROUND,POINT,0,x,z,0))
-        self.advance(30.,lambda:d.shots['bomb'] and not any(e['kind']==BOMB for e in d.effects.pending))
-        # The displayed four points have lateral offsets .632, .807, .124
-        # and 1.018 from a hull with a maximum half-width of .767.
+        self.advance(30.+group['ready_at'],lambda:d.shots['bomb'] and not any(e['kind']==BOMB for e in d.effects.pending))
+        # The inner pair crosses the hull, the outer pair clears both sides.
+        d.air.pattern_rng = rng
         self.assertEqual((d.stats['bombHits'],d.shots['bomb']),(2,4))
         self.assertEqual(d.stats['airDamage'],3036)
         impact = [(t,ord(buf)) for t,m,buf in self.log if m==79 and ord(buf)!=6]
@@ -631,6 +652,7 @@ class Session(unittest.TestCase):
 
     def test_assign_feedback_and_edit_at_the_lock_boundary(self):
         d = self.play()
+        d.air.enemy_aa = ()
         d.air.patrol_at = 999.
         group = d.air.groups[6]
         accepted = self.send(ASSIGN_ORDER,order(6,ATTACK_SHIP))
@@ -640,7 +662,7 @@ class Session(unittest.TestCase):
         update = self.send(CHANGE_GOAL,order(6,ATTACK_SHIP,angle=64,edit=uid))
         marker = next(raw(m) for m in update['wireMessages'] if m['id']==146)
         self.assertEqual(struct.unpack('<BBBBq3fbB',marker),(6,uid,1,36,BOT,-30.,0.,-15.,1,64))
-        self.advance(35.,lambda:group['lock'])
+        self.advance(35.+group['ready_at'],lambda:group['lock'])
         self.assertTrue(group['lock'])
         locked = self.send(CHANGE_GOAL,order(6,ATTACK_SHIP,angle=128,edit=uid))
         self.assertEqual([raw(m) for m in locked['wireMessages'] if m['id']==146],[marker])
@@ -657,10 +679,14 @@ class Session(unittest.TestCase):
 
     def test_service_can_queue_launch_cancel_and_rearm_for_next_attack(self):
         d = self.play()
+        # Random main battery fires can delay recovery past this fixture's
+        # deadline. The deck closure and release are tested separately.
+        d.next_bot = float('inf')
+        d.air.enemy_aa = ()
         d.air.patrol_at = 999.
         group = d.air.groups[7]
         self.send(ASSIGN_ORDER,order(7,ATTACK_SHIP))
-        self.advance(65.,lambda:group['state']==PREPARING)
+        self.advance(65.+group['ready_at'],lambda:group['spent'] and group['state']==PREPARING)
         self.assertEqual(group['state'],PREPARING)
         deadline = group['ready_at']
         prequeue = self.send(ASSIGN_ORDER,order(7,LAUNCH))
@@ -684,20 +710,47 @@ class Session(unittest.TestCase):
         self.assertEqual(d.shots['bomb'],8)
         self.assertEqual([ord(buf[0]) for t,m,buf in self.log if m==133],[7,7])
 
+    def test_burning_deck_holds_a_return_until_damage_control(self):
+        d = self.play()
+        d.next_bot = float('inf')
+        d.air.enemy_aa = ()
+        d.air.patrol_at = 999.
+        group = d.air.groups[7]
+        self.assertTrue(self.send(ASSIGN_ORDER,order(7,LAUNCH)))
+        self.advance(45.,lambda:group['state']==FLY)
+        self.assertEqual(group['state'],FLY)
+        for _ in range(4):
+            d.score(False,150)
+        self.assertTrue(d.air.deck_closed)
+        self.assertTrue(self.send(ASSIGN_ORDER,order(7,LAND)))
+        self.advance(14.,lambda:group['state']==IN_LAND_QUEUE)
+        self.assertEqual(group['state'],IN_LAND_QUEUE)
+        self.assertNotIn(LANDING,d.air.active)
+        self.assertTrue(self.send(21,cell('b',CONTROL)))
+        self.advance(1.,lambda:group['state']==LANDING)
+        self.assertFalse(d.air.deck_closed)
+        self.assertEqual(group['state'],LANDING)
+        self.advance(20.,lambda:group['state']==READY)
+        self.assertEqual(group['state'],READY)
+        self.assertEqual(d.air.sorties,1)
+
     def test_drop_loses_one_or_all_aircraft_before_release(self):
         d = self.play()
+        d.air.enemy_aa = ()
         d.air.patrol_at = 999.
         for index in (6,7):
             self.send(ASSIGN_ORDER,order(index,ATTACK_SHIP))
             group = d.air.groups[index]
-            self.advance(35.,lambda:group['spent'])
+            self.advance(35.+max(0.,group['ready_at']-d.clock),lambda:group['spent'])
             self.assertEqual(group['strike']['phase'],'dropping')
             for _ in range(1 if index==6 else group['count']):
                 d.air._air_loss(self.arena.w,[],group,BOT)
-            self.advance(2.)
+            self.advance(5.,lambda:'strike' not in group or group['strike']['phase']=='exit')
             self.assertEqual(d.shots['bomb'],3)
         self.assertNotIn('strike',group)
         self.assertEqual(group['state'],PREPARING)
         self.assertEqual([ord(buf[0]) for _,m,buf in self.log if m==133],[6])
-        self.assertEqual([struct.unpack_from('<qBBB',buf)[3] for _,m,buf in self.log if m==148],[4,3,4])
+        self.assertEqual([struct.unpack_from('<qBBB',buf)[3] for _,m,buf in self.log if m==148],[4,4])
+        self.assertEqual([struct.unpack_from('<q',b)[0] for _,m,b in self.log if m==113],
+                         [d.air.groups[6]['plane_id']])
         self.assertLessEqual(d.stats['bombHits'],3)

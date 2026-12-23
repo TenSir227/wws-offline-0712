@@ -3,6 +3,7 @@ import json
 import math
 import random
 from arena_dispersion import ellipse, point as spread_point
+from arena_air_model import torpedo_clock
 import os
 from collections import Counter
 from arena_ballistics import METRES_PER_UNIT, FLIGHT_TIME_SCALE, native_time_left, solve_shell, ShellPath
@@ -158,7 +159,7 @@ def _local(point, center, yaw, radius):
 def _passage(event, now, other, armor, pose):
     """Sweep a trail relative to one ship, stopping at shore or range."""
     start = event.get('checked',event['born'])
-    end = min(now,event['at'])
+    end = min(now,event.get('travel_until',event['at']))
     origin = event['point']
     vx, _, vz = event['vector']
     def at(t):
@@ -185,6 +186,9 @@ def _passage(event, now, other, armor, pose):
             x,y,z = at(t)
             dx = x-previous[0]-(other.position[0]-previous[0])*f
             dz = z-previous[2]-(other.position[2]-previous[2])*f
+            # Deep aircraft weapons retain their nominal hull intersection
+            # depth even when the recorded client trail is shallower.
+            y = event.get('hull_y',y)
             return dx*c-dz*s,y-previous[1]-(other.position[1]-previous[1])*f,dx*s+dz*c
         # Subdivide unusually long turns, including wraparound at +/- pi.
         steps = max(1,int(math.ceil(abs(turn)/.05)))
@@ -256,12 +260,16 @@ class Effects(object):
         self.track_potential = False
         self.potential = 0.
 
-    def _add(self, owner, kind, power, radius, point, at, source, graphic=False, **extra):
+    def _next_shot(self):
         self.serial = self.serial % 65535 + 1
-        self.pending.append(dict(owner=owner, kind=kind, power=power, radius=radius,
-                                 point=point, at=at, source=source, shot=self.serial,
-                                 graphic=graphic, **extra))
         return self.serial
+
+    def _add(self, owner, kind, power, radius, point, at, source, graphic=False, **extra):
+        key = self._next_shot()
+        self.pending.append(dict(owner=owner, kind=kind, power=power, radius=radius,
+                                 point=point, at=at, source=source, shot=key,
+                                 graphic=graphic, **extra))
+        return key
 
     def shells(self, now, owner, aim, guns, ammo, mounts, power, secondary=None, modifiers=None, target_shift=1.):
         item, speed, _, _ = guns['ammo'][ammo]
@@ -408,7 +416,18 @@ class Effects(object):
             previous=sample
         return None
 
-    def trails(self, now, owner, start, yaw, item, speed, arming, count, power, span, source, limit, origins=None,aims=None):
+    def trails(self, now, owner, start, yaw, item, speed, arming, count, power, span, source, limit,
+               origins=None,aims=None,air_params=None):
+        report,travel = limit/speed,limit/speed
+        coast = None
+        rules = {}
+        if source=='air':
+            report,travel,arming = torpedo_clock(limit,speed,arming)
+            coast = getattr(self.terrain,'air_coast',None)
+            if air_params and air_params.get('ignoreClasses'):
+                rules['ignore_classes'] = tuple(air_params['ignoreClasses'])
+            if air_params and 'trailDepth' in air_params:
+                rules['hull_y'] = -air_params['depth']
         self.volley += 1
         if owner==PLAYER:
             self.shots['airTorpedo' if source=='air' else 'ship'] += count
@@ -425,17 +444,36 @@ class Effects(object):
             heading = direction(pos,aims[i]) if aims is not None else yaw + delta * span
             vector = (math.sin(heading) * speed, 0., math.cos(heading) * speed)
             trail = dict(paramsID=item,pos=pos,dir=vector,ownerID=owner,salvoID=self.volley,skinID=0)
-            published = self.torpedo_visible is None or self.torpedo_visible(owner,item,pos)
-            seconds = limit/speed
+            seconds = travel
             shore = None
+            expiry = None
+            precise = coast is not None and -1.<=pos[1]<=0.
+            stop_at = report
             if self.terrain is not None:
                 end = tuple(p+v*seconds for p,v in zip(pos,vector))
-                if self.terrain.blocks((pos[0],0.,pos[2]),(end[0],0.,end[2])):
+                if precise:
+                    shore = coast.contact(pos,end)
+                    if shore==pos:
+                        # A dry drop still consumes a weapon and an ID. It has
+                        # no water trail, contact sweep or end notification.
+                        self._next_shot()
+                        continue
+                elif self.terrain.blocks((pos[0],0.,pos[2]),(end[0],0.,end[2])):
                     shore = self.terrain.clip_water(pos,end)
+                if shore is not None:
                     seconds = distance(pos,shore)/speed
-            key = self._add(owner, TORPEDO, power, 0., pos, now + seconds,
+                    # Stop physical movement immediately. Only the report waits
+                    # for the next replay sample plus one step, bounded by range.
+                    stop_at = min(report,(math.ceil(7.*seconds)+1.)/7.) if precise else seconds
+                    if precise and stop_at==report:
+                        # Expiry wins the notification tie. Keep the shorter
+                        # physical sweep so a hull behind land cannot be hit.
+                        expiry = end
+            published = self.torpedo_visible is None or self.torpedo_visible(owner,item,pos)
+            key = self._add(owner, TORPEDO, power, 0., pos, now + stop_at,
                             source, True, vector=vector, born=now, armed=now + arming,
-                            item=item,trail=trail,published=published,shore=shore)
+                            item=item,trail=trail,published=published,shore=shore,travel_until=now+seconds,
+                            air_coast=precise and shore is not None,air_expiry=expiry,**rules)
             trail['shotID'] = key
             if published:
                 trails.append(trail)
@@ -519,6 +557,9 @@ class Effects(object):
     def _contact(self,event,now,other,segment=None):
         point,result,power = event['point'],None,event['power']
         kind = event['kind']
+        if ('ignore_classes' in event and
+                getattr(getattr(other,'collider',None),'species',None) in event['ignore_classes']):
+            return None
         if kind in (MAIN,SECONDARY):
             contact = self._shell_contact(event,now,other,segment)
             if contact is None:
@@ -626,8 +667,9 @@ class Effects(object):
             elif 'vector' not in event and now<deadline:
                 waiting.append(event)
                 continue
-            if 'trail' in event and not event['published'] and now<event['at']:
-                point = tuple(p+v*(now-event['born']) for p,v in zip(event['point'],event['vector']))
+            if ('trail' in event and not event['published'] and now<event['at'] and
+                    (not event.get('air_coast') or now<event['travel_until'])):
+                point = tuple(p+v*(min(now,event['travel_until'])-event['born']) for p,v in zip(event['point'],event['vector']))
                 if self.torpedo_visible(event['owner'],event['item'],point):
                     trails.append(dict(event['trail'],pos=point))
                     event['published'] = True
@@ -651,7 +693,7 @@ class Effects(object):
                     x,_,z = event['point']
                     dx,_,dz = event['vector']
                     lo = event.get('checked',event['born'])-event['born']
-                    hi = min(now,event['at'])-event['born']
+                    hi = min(now,event.get('travel_until',event['at']))-event['born']
                 x0,x1 = x+lo*dx,x+hi*dx
                 z0,z1 = z+lo*dz,z+hi*dz
                 if x1<x0:x0,x1 = x1,x0
@@ -668,7 +710,7 @@ class Effects(object):
                             continue
                     contacts.append((distance(origin,hit),other.identity,contact))
             if 'vector' in event:
-                event['checked'] = now
+                event['checked'] = min(now,event.get('travel_until',event['at']))
             if contacts:
                 travel,identity,(point,inside,power,result) = min(contacts,key=lambda item:item[:2])
             elif now<deadline:
@@ -678,7 +720,7 @@ class Effects(object):
                 land = event.get('land') or event.get('shore')
                 point,inside,power,result = land or event['point'],False,0,None
                 if 'vector' in event and land is None:
-                    point = tuple(p+v*(event['at']-event['born']) for p,v in zip(point,event['vector']))
+                    point = tuple(p+v*(event.get('travel_until',event['at'])-event['born']) for p,v in zip(point,event['vector']))
             # Potential damage is a separate statistic at the actual stop.
             if (self.track_potential and event['owner']!=PLAYER and event['kind'] in (MAIN,SECONDARY)
                     and (inside or not land) and any(other.identity==PLAYER and
@@ -701,7 +743,7 @@ class Effects(object):
                 material = NO_HIT
             elif land is not None:
                 material = HIT_GROUND
-                if 'vector' in event:
+                if 'vector' in event and not event.get('air_coast'):
                     point = (point[0],0.,point[2])
             elif 'flight' in event and point[1]>1.e-6:
                 # A range-limited elevated miss has no surface contact.
@@ -709,8 +751,18 @@ class Effects(object):
             else:
                 material = HIT_WATER
             if event['graphic'] and event.get('published',True):
+                hit_type = material << 2
+                if event['kind']==TORPEDO and event['source']=='air' and not inside:
+                    if contacts:
+                        hit_type = (HIT_ENTITY << 2) | 1
+                    elif event.get('air_expiry') is not None:
+                        point,hit_type = event['air_expiry'],NO_HIT
+                    elif land is None:
+                        hit_type = NO_HIT
+                    elif event.get('air_coast') and deadline<event['armed']:
+                        hit_type = (HIT_GROUND << 2) | 1
                 stops.append(dict(pos=point, ownerID=event['owner'], shotID=event['shot'],
-                                  hitType=material << 2))
+                                  hitType=hit_type))
             elif not event['graphic'] and event.get('item'):
                 effects.append(dict(pos=point, paramsID=event['item'], hitType=material))
         self.pending = waiting

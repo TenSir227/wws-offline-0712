@@ -27,8 +27,10 @@ from test_arena_duel import HAKURYU, MUSASHI, MIDWAY, cell, raw
 from test_arena_session import MODULES
 from test_arena_orders import order
 from arena_afterbattle import FIELDS
-from arena_air import ASSIGN_ORDER, ATTACK_SHIP, ATTACK_GROUND, POINT, ESCORT_PLANE, FRIEND_PLANE
-from arena_effects import PLAYER, BOT
+from arena_air import (ASSIGN_ORDER, ATTACK_SHIP, ATTACK_GROUND, POINT, ESCORT_PLANE, FRIEND_PLANE,
+                       PREPARING, READY, LAUNCHING)
+from arena_consumables import CONTROL
+from arena_effects import PLAYER, BOT, BOMB_ARMOR_RIBBONS
 from check_port import check_streams
 import native_bootstrap
 import native_msgpack
@@ -410,30 +412,53 @@ class WorkerTest(unittest.TestCase):
             # Both fleets' independently dispersed volleys affect the end
             # time. Keep this fixture deterministic across repeated runs.
             duel.effects.dispersion_rng.seed(1234)
+            duel.air.pattern_rng.seed(712)
+            duel.air.combat_rng.seed(712)
+            self.active_duel = duel
             return duel
         self.replace(port_arena,'Duel',repeatable)
         tid = 4286988208
         self.submit(148,struct.pack('<BBq',18,2,tid),3)
         self.begin(HAKURYU)
+        # Close at half speed so returning strikes spend less time in transit.
+        self.submit(34,cell('f',.5),reply=False)
         self.attack(3)
         self.attack(0,ESCORT_PLANE)
         for i in (4,5,6,7):
             self.attack(i)
+        def confirmed(messages):
+            for m in messages:
+                if m['id']==113:
+                    plane = struct.unpack_from('<q',raw(m))[0]
+                    if plane&0xffffffff==PLAYER:
+                        yield (plane>>32)-1
         released = []
-        for step in xrange(800):
-            # An independently scattered secondary battery is no longer
-            # guaranteed to finish the opponent after one sortie.
-            if step==480:
-                self.attack(3)
-                self.attack(4)
-                self.attack(5)
+        departed,available = [],set()
+        for step in xrange(1600):
+            # Use the client's actual deck feedback. A plane still in the
+            # landing queue cannot accept a new strike at a fixed deadline.
+            if step%8==0:
+                for index in sorted(available):
+                    self.attack(index)
+                available.clear()
+            d = self.active_duel
+            if d.air.deck_closed and d.consumables.ready.get(CONTROL,0.)<=d.clock:
+                self.submit(21,cell('b',CONTROL))
             messages = self.tick()['wireMessages']
-            released.extend(ord(raw(m)[0]) for m in messages if m['id']==133)
+            for m in messages:
+                if m['id']==84:
+                    index,state = struct.unpack('<BB',raw(m))
+                    if state==LAUNCHING:
+                        departed.append(index)
+                    if index>=3 and state in (PREPARING,READY):
+                        available.add(index)
+            released.extend(confirmed(messages))
             if any(m['id']==82 and len(raw(m))==2 for m in messages):
                 break
         else:
             self.fail('Carrier battle did not finish')
         self.assertTrue(set((3,4,5,6,7)).issubset(released))
+        self.assertTrue(set((0,3,4,5,6,7)).issubset(departed))
         first = self.finish()
         self.assertGreater(first['bombHits'],0)
         self.assertGreater(first['torpedoHits'],0)
@@ -483,8 +508,19 @@ class WorkerTest(unittest.TestCase):
             reply = self.submit(ASSIGN_ORDER,order(i,ATTACK_GROUND,POINT,0,-30.,-15.,0))
             self.assertEqual([raw(m) for m in reply['wireMessages'] if m['id']==93],
                              [struct.pack('<BBB',i,ATTACK_GROUND,1)])
-        for step in xrange(160):
-            self.tick()
+        manual,bomb_ribbons = [],[]
+        ribbon_ids = set(r[0] for r in BOMB_ARMOR_RIBBONS.values())
+        for step in xrange(400):
+            messages = self.tick()['wireMessages']
+            manual.extend(confirmed(messages))
+            bomb_ribbons.extend(ord(raw(m)) for m in messages
+                                if m['id']==79 and ord(raw(m)) in ribbon_ids)
+            if len(manual)==2:
+                break
+        self.assertEqual(manual,[4,5])
+        for _ in xrange(20):
+            bomb_ribbons.extend(ord(raw(m)) for m in self.tick()['wireMessages']
+                                if m['id']==79 and ord(raw(m)) in ribbon_ids)
         self.finish(early=True)
         state = self.state()
         self.assertEqual(state['arenaHistory'][1:3],[second,first])
@@ -493,7 +529,8 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(state['campaigns']['taskProgress'][tid],2)
         self.assertEqual(state['arenaHistory'][0]['sid'],MIDWAY)
         self.assertEqual(state['arenaHistory'][0]['sorties'],2)
-        self.assertEqual(state['arenaHistory'][0]['bombHits'],2)
+        self.assertEqual(len(bomb_ribbons),3)
+        self.assertEqual(state['arenaHistory'][0]['bombHits'],len(bomb_ribbons))
         self.assertEqual([v['resourceId'] for v in self.streams],[0x1201,0x102]*2)
         conn = httplib.HTTPConnection('127.0.0.1',self.http.server_port,timeout=5.)
         try:

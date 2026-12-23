@@ -7,7 +7,8 @@ from collections import Counter
 from arena_air import (AirWing, READY, DISBANDED, LAUNCHING, FLY, IN_LAND_QUEUE, LANDING,
                        ATTACK_PLANE, ATTACK_SHIP, MOVE_TO, ESCORT_PLANE, LAND, LAUNCH,
                        ENEMY_PLANE, ENEMY_SHIP, FRIEND_PLANE, POINT, BY_SHIP, BY_FIGHTER,
-                       _reveal, _aa_attrition, returning)
+                       _reveal, returning)
+from arena_air_model import aa_losses, aura_strength, dispersion, recover
 from arena_codec import select
 from arena_effects import PLAYER, SCALE, distance, direction, shift
 from port_ships import _unfitted
@@ -256,9 +257,9 @@ class FleetAir(object):
             for c in wing.catapults:
                 if c.group.get('intercept')==key:
                     c._stop(self.duel.w,out)
-        for ship,tracked in self.duel.air.aa_tracking.items():
-            if tracked==key and team in (None,self.duel.fleet.ships[ship].team):
-                self.duel.air._track(self.duel.w,out,ship,0)
+        for ship,slots in self.duel.air.aa_assignments.items():
+            if key in slots and team in (None,self.duel.fleet.ships[ship].team):
+                self.duel.air._track(self.duel.w,out,ship,0,[0 if x==key else x for x in slots])
 
     def unpublish(self,out,g):
         key = g['plane_id']
@@ -357,6 +358,15 @@ class FleetAir(object):
                 self.targets[1-wing.team].discard(key)
                 break
 
+    def disrupts(self,g):
+        # Suppression is an area effect. A circle may be damaging another
+        # squadron and still disrupt this one. Only player consumables run here.
+        d = self.duel
+        source = d.fleet.ships[PLAYER]
+        if not d.air.aa or source.hp<=0 or source.team==g.get('team',0):
+            return False
+        return dispersion(source.ship['aa'],distance(source.position,g['pos']),d.air.aa_factor)
+
     def defense(self,out,dt):
         d = self.duel
         flying = [[g for g in self.flying(team) if g['state']==FLY] for team in (0,1)]
@@ -364,6 +374,7 @@ class FleetAir(object):
         for identity,s in sorted(d.fleet.ships.items()):
             candidates = flying[1-s.team] if s.hp>0 and (identity!=PLAYER or d.air.aa) else ()
             focus = 0
+            slots = [0]*len(s.ship['aa'])
             if candidates and s.ship['aa']:
                 nearest = min((distance(s.position,g['pos']),g['plane_id'],g) for g in candidates)
                 preferred = None
@@ -371,38 +382,33 @@ class FleetAir(object):
                     target = self.by_id.get(d.air.aa_goal)
                     if target and target['state']==FLY and target.get('published',True):
                         preferred = (distance(s.position,target['pos']),d.air.aa_goal,target)
-                for aura in s.ship['aa']:
+                for i,aura in enumerate(s.ship['aa']):
                     gap,key,g = preferred if preferred and preferred[0]<=aura['range'] else nearest
                     if gap>aura['range']:
                         continue
-                    if self.published(key) and s.visible and (not focus or key==d.air.aa_goal):
-                        focus = key
+                    if self.published(key) and s.visible:
+                        slots[i] = key
+                        if not focus or key==d.air.aa_goal:
+                            focus = key
                     vitality = g['params'].get('vitality',0.)
                     if returning(g):
                         vitality *= g['params'].get('returnHealth',1.)
                     if not vitality or not dt:
                         continue
-                    if identity==PLAYER:
-                        factor = d.air.instruction_aa*(max(1.,d.air.aa_factor) if aura['defensive'] else 1.)
-                        if key==d.air.aa_goal:
-                            factor *= aura.get('manual',1.)
-                    else:
-                        factor = d.air.ai_aa_multiplier
-                    strength = dt*aura['strength']*factor
+                    own = identity==PLAYER
+                    factor = d.air.instruction_aa if own else d.air.ai_aa_multiplier
+                    strength = dt*factor*aura_strength(aura,gap,own and key==d.air.aa_goal,
+                                                       d.air.aa_factor if own else 1.)
                     damage.setdefault(key,Counter())[identity] += strength/(vitality*self.wings[key&0xffffffff].aircraft_health_factor)
-            d.air._track(d.w,out,identity,focus)
+            d.air._track(d.w,out,identity,focus,slots)
         if not dt:
             return
         for g in flying[0]+flying[1]:
             key = g['plane_id']
-            recovery = self.wings[key&0xffffffff].aircraft_recovery
-            ledger = g.get('aa_credit')
-            if recovery and ledger and sum(ledger.values()):
-                left = max(0.,1.-dt*recovery*g['count']/sum(ledger.values()))
-                for identity in ledger:
-                    ledger[identity] *= left
+            wing = self.wings[key&0xffffffff]
+            recover(g,dt*wing.aircraft_recovery)
             if key in damage:
-                for attacker in _aa_attrition(g,damage[key]):
+                for attacker in aa_losses(g,damage[key],wing.combat_rng):
                     self.loss(out,g,attacker)
 
     def tick(self,elapsed,dt):

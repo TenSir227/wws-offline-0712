@@ -52,7 +52,11 @@ class Terrain(object):
         width,depth = row['shape']
         if len(grid)!=width*depth:
             raise ValueError('Incorrect terrain sample count')
-        return cls(row['bounds'],row['shape'],row['step'],grid)
+        terrain = cls(row['bounds'],row['shape'],row['step'],grid)
+        if row.get('airCoast') or row.get('airRocks'):
+            from arena_air_coast import AirCoast
+            terrain.air_coast = AirCoast(row.get('airCoast',{}),row.get('airRocks'))
+        return terrain
 
     def height(self,x,z):
         """Bilinear coast height in world units. Outside map data is open sea."""

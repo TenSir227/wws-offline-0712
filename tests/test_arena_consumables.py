@@ -195,6 +195,7 @@ class ConsumablesTest(unittest.TestCase):
         for kind,items,icon in ((SCOUT,[],4288085712),(FIGHTER,[0,0,4289896368],4276977360)):
             d = self.battle(MUSASHI,items)
             d.air.patrol_at = 999.  # Uninterrupted recovery is covered separately from losses.
+            d.air.enemy_aa = ()
             self.assertFalse(d.air.groups)
             group = d.air.catapult.group
             packets = self.use(d,kind)
@@ -230,6 +231,9 @@ class ConsumablesTest(unittest.TestCase):
     def test_surface_fighter_engages_and_scout_loss_ends_effect(self):
         for kind,items in ((SCOUT,[]),(FIGHTER,[0,0,4289896368])):
             d = self.battle(MUSASHI,items)
+            # Isolate fighter contact from the opposing ship's fitted AA.
+            d.air.enemy_aa = ()
+            d.air.combat_rng.seed(712)
             d.bot.position = (-30.,0.,125.)
             d._steer_bot = lambda:None
             d.handle(18,cell())
@@ -237,6 +241,11 @@ class ConsumablesTest(unittest.TestCase):
             g = d.air.catapult.group
             packets = []
             for t in xrange(1,321):
+                if d.air.patrol:
+                    victim = d.air.patrol if kind==FIGHTER else g
+                    other = g if kind==FIGHTER else d.air.patrol
+                    victim['fight_remaining'] = .0001
+                    other['fight_remaining'] = 1000.
                 packets.extend(d.tick(t*.25))
                 if d.air.lost or d.air.down:
                     break
@@ -268,6 +277,42 @@ class ConsumablesTest(unittest.TestCase):
                 d.tick(expiry)
                 self.assertIn(134,[m['id'] for m in self.use(d,kind)])
 
+    def test_aa_kill_during_interception_clears_scout_warning_before_removal(self):
+        d = self.battle(MUSASHI)
+        a = d.air
+        self.use(d,SCOUT)
+        g = a.catapult.group
+        a.clock = max(a.patrol_at,g['sample'])
+        a.catapult.tick(self.w,a)
+        a.enemy_position = g['pos']
+        a._surface_patrol(self.w,[])
+        a.patrol['published'] = True
+        a._threat(self.w,[],g)
+        self.assertIs(a.threat,g)
+        g['aa_threshold'] = .0001
+        out = []
+        a._fleet_aa(self.w,out,.25)
+        self.assertEqual(a.losses[('Scout','ship')],1)
+        self.assertIsNone(a.threat)
+        ids = [m['id'] for m in out]
+        self.assertEqual(ids.count(123),1)
+        self.assertLess(ids.index(123),ids.index(126))
+        self.assertEqual(g['state'],READY)
+
+    def test_unpublished_patrol_is_never_a_visible_aa_target(self):
+        a = self.battle(4277057520).air
+        a.clock = a.patrol_at
+        a.enemy_position = a.position
+        a._surface_patrol(self.w,[])
+        self.assertFalse(a.patrol['published'])
+        out = []
+        a.sync_defense(self.w,out)
+        self.assertEqual(out,[])
+        self.assertEqual(a.aa_tracking[1001],0)
+        a.patrol['published'] = True
+        a.sync_defense(self.w,out)
+        self.assertEqual(a.aa_tracking[1001],a.patrol['plane_id'])
+
     def test_fitted_aura_slots_and_target_cleanup(self):
         for sid in (3763221968,3765384656):
             self.assertEqual(len(self.battle(sid).air.aa_zones[1001]),5)
@@ -276,6 +321,7 @@ class ConsumablesTest(unittest.TestCase):
             self.assertEqual(len(d.air.aa_zones[1001]),count)
         self.assertEqual(self.battle(4293801680).air.aa_zones[1001],[])
         d = self.battle(4277057520)
+        d.air.combat_rng.seed(712)
         d.bot.position = (-30.,0.,180.)
         d._steer_bot = lambda:None
         key = (1<<32)|2001
@@ -289,12 +335,14 @@ class ConsumablesTest(unittest.TestCase):
         self.assertEqual(d.air.down,0)
         self.assertEqual(d.air.patrol['exposure'],0.)
         d.bot.position = d.player.position
+        d.air.patrol['aa_threshold'] = .001
         self.assertTrue(self.use(d,DEFENSE))
         packets = []
         for i in xrange(12):
             packets.extend(d.tick(d.clock+.25))
         self.assertEqual(packets.count(tracking),1)
         self.assertEqual(packets.count(clear),1)
+        self.assertLess(packets.index(tracking),next(i for i,m in enumerate(packets) if m['id']==126))
         self.assertLess(packets.index(clear),next(i for i,m in enumerate(packets) if m['id']==112))
         self.assertEqual(d.air.aa_tracking[1001],0)
         self.assertEqual(d.stats['planesDown'],1)

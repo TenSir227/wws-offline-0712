@@ -771,16 +771,14 @@ class FleetDuel(Duel):
                 out += [select(state.identity),self.w.property('Vehicle','health',float(state.hp)),select()]
             if state.identity==PLAYER:
                 self.hp,self.full = state.hp,state.full
-                self.air.aircraft_health_factor = bonus['aircraft_max_hp']
-                self.air.aircraft_recovery = bonus['aircraft_heal_per_second']
+                self.air.aircraft_bonus(bonus['aircraft_max_hp'],bonus['aircraft_heal_per_second'])
                 if state.driver.reload_factor!=bonus['reload']:
                     out.append(select(PLAYER))
                     out += self.reload_modifiers(bonus['reload'])
                     out.append(select())
             elif self.fleet_air and state.identity in self.fleet_air.wings:
                 wing = self.fleet_air.wings[state.identity]
-                wing.aircraft_health_factor = bonus['aircraft_max_hp']
-                wing.aircraft_recovery = bonus['aircraft_heal_per_second']
+                wing.aircraft_bonus(bonus['aircraft_max_hp'],bonus['aircraft_heal_per_second'])
             state.driver.reload_factor = bonus['reload']
         self.enemy_hp = self.fleet.ships[BOT].hp
         self.enemy_full = self.fleet.ships[BOT].full
