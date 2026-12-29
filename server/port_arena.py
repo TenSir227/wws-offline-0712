@@ -439,6 +439,7 @@ class Arena(object):
             state=port_store.read(self.db)
             self.shell_dispersion=port_modifiers.dispersion_overrides(state)
             self.dispersion_style=port_modifiers.dispersion_style(state)
+            self.enemy_level=port_modifiers.ai_level(state)
             self.ship=native_ship(state,sid)
             self.ship['playerName']=player_name_bytes(state)
             tier=port_ships.SHIPS[sid]['level']
@@ -669,6 +670,7 @@ class Arena(object):
             self.duel=FleetDuel(self.w,self.ship,self.bot,self.air,self.extras,spawns=self.spawns,
                                 spawn_headings=self.spawn_headings,terrain=self.terrain,bounds=bounds,
                                 preloaded_armor=self.preloaded_armor)
+            self.duel.set_difficulty(self.enemy_level)
         else:
             self.duel=Duel(self.w,self.ship,self.bot,self.air)
         self.duel.step_interval=1./SIMULATION_HZ

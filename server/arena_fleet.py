@@ -23,6 +23,7 @@ from arena_modules import Modules, MAIN_GUN
 from arena_navigation import Navigation
 from arena_main_slots import MainSlots
 from arena_carriers import FleetAir
+import arena_tactics
 
 
 # For a type-0 loss 1219756 chooses the second stage locally. Its
@@ -55,6 +56,7 @@ class ShipState(object):
         self.repair = NpcRepairParty(driver.identity,ship) if driver.identity!=PLAYER else None
         self.torpedoes = NpcTorpedoes(ship['tubes']) if driver.identity!=PLAYER else None
         self.main_slots = MainSlots(ship['guns']) if driver.identity!=PLAYER else None
+        self.tactics = None
 
     def __getattr__(self,name):
         return getattr(self.driver,name)
@@ -426,6 +428,9 @@ class FleetDuel(Duel):
         self.target_shift = {s.identity:s.ship.get('targetShift',1.) for s in states}
         self.fire_starts,self.armor_counts = Counter(),Counter()
         self.shots_by_owner = dict((s.identity,Counter()) for s in states)
+        self.damage_base = {}
+        self._torpedo_contacts = {}
+        self.set_difficulty(arena_tactics.DEFAULT_LEVEL)
         self.effects.armored = armored
         self.effects.terrain = terrain
         preloaded_armor = preloaded_armor or {}
@@ -449,6 +454,23 @@ class FleetDuel(Duel):
         carriers = [s for s in states if s.identity!=PLAYER and s.ship.get('species')=='AirCarrier']
         if carriers:
             self.fleet_air = FleetAir(self,carriers)
+
+    def set_difficulty(self,level):
+        tactics = arena_tactics.levels(self.fleet.ships.values(),level)
+        damage = arena_tactics.LEVELS[level-1]['damage']
+        self.damage_base = {}
+        for identity,ship in self.fleet.ships.items():
+            ship.tactics = tactics.get(identity)
+            if ship.team and damage!=1.:
+                self.damage_base[identity] = damage
+        self.effects.damage_factors = dict(self.damage_base)
+
+    def spotted_torpedoes(self,team):
+        at,seen = self._torpedo_contacts.get(team,(-1.,None))
+        if self.clock-at>=.25:
+            seen = arena_tactics.spotted_torpedoes(self,team)
+            self._torpedo_contacts[team] = self.clock,seen
+        return seen
 
     @property
     def kills(self):
@@ -594,6 +616,11 @@ class FleetDuel(Duel):
             self._npc_steer(state,point,.78 if target and distance(state.position,target.position)<320. else .45)
             nav.steer(self.clock,state,self.fleet.living(state.team),known)
             return
+        refuge = state.tactics.retreat(self,state,known)
+        if refuge is not None:
+            self._npc_steer(state,refuge,1.)
+            nav.steer(self.clock,state,self.fleet.living(state.team),known)
+            return
         objectives = getattr(self,'objectives',None)
         station = objectives.npc_goal(state) if objectives else None
         station = nav.patrol(self.clock,state.driver,station,
@@ -621,34 +648,43 @@ class FleetDuel(Duel):
                  if self.sight.is_spotted(state.team,s) and self.sight.in_view(state,s)]
         for contact in known:
             state.last_seen[contact.identity] = contact.position,self.clock
-        target = min(known,key=lambda s:distance(state.position,s.position)) if known else None
+        tactics = state.tactics
+        target = tactics.choose(self,state,known)
         self._navigate(state,target,known)
+        out = tactics.smoke(self,state,known)
+        tactics.dodge(self,state)
         if target is None:
-            return state.main_slots.update(self.w,state.driver,None,None,delta,self.clock)[0]
+            return out+state.main_slots.update(self.w,state.driver,None,None,delta,self.clock)[0]
         gap = distance(state.position,target.position)
-        count,out = state.torpedoes.aim(self,state.driver,target,delta)
+        count,launched = state.torpedoes.aim(self,state.driver,target,delta)
+        out += launched
         if count:
             self.shots_by_owner[state.identity]['ship'] += count
         guns = state.ship['guns']
         if not guns:
             return out
-        aim = target.projected(gap*30./(guns['ammo'][0][1]*2.75))
-        aim = shift(aim,direction(state.position,aim),0.,(-3.,1.,5.,-1.)[(state.salvos+1)%4])
+        ammo = tactics.ammo(state,target,guns)
+        aim = tactics.aim(state,target,guns,ammo,gap)
         updates,mounts = state.main_slots.update(self.w,state.driver,target.identity,aim,delta,self.clock)
         out += updates
         if state.modules.until:
             mounts = [i for i in mounts if MAIN_GUN+i not in state.modules.until]
-        if not mounts or self.clock<state.next_shot or not 1.<gap<=guns['distance']:
+        if not mounts or self.clock<max(state.next_shot,tactics.engage) or not 1.<gap<=guns['distance']:
             return out
+        if not arena_tactics.line_of_fire(self.effects,state.position,aim,tactics.shell(guns,ammo)):
+            state.next_shot = self.clock+.6
+            tactics.blocked(self.clock)
+            return out
+        tactics.fired()
         state.next_shot = self.clock+guns['delay']*guns.get('reloadFactor',1.)*state.driver.reload_factor
         state.salvos += 1
         count = sum(barrel_counts(guns,mounts))
         total = sum(barrel_counts(guns,xrange(guns['count'])))
-        self.shots_by_owner[state.identity]['main'+guns['ammoTypes'][0]] += count
+        self.shots_by_owner[state.identity]['main'+guns['ammoTypes'][ammo]] += count
         self.sight.fired(state.identity)
         first = len(self.effects.pending)
         out += state.main_slots.fire(self.w,state.driver,mounts)+self.effects.shells(
-            self.clock,state.driver,aim,guns,0,mounts,max(1,int(target.full*.08/total)),
+            self.clock,state.driver,aim,guns,ammo,mounts,max(1,int(target.full*.08/total)),
             target_shift=self.target_shift[target.identity])
         return out+self.incoming_alert(state.identity,gap,first) if target.identity==PLAYER else out
 
@@ -757,7 +793,7 @@ class FleetDuel(Duel):
         out = []
         for state in self.fleet.living():
             bonus = self.objectives.bonuses(state.team,state.ship['species'])
-            self.effects.damage_factors[state.identity] = bonus['damage']
+            self.effects.damage_factors[state.identity] = bonus['damage']*self.damage_base.get(state.identity,1.)
             new_full = int(round(state.ship['hp']*bonus['max_hp']))
             added = new_full-state.full
             state.full = new_full

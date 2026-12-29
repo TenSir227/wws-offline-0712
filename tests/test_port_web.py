@@ -189,6 +189,18 @@ class PortWebTests(unittest.TestCase):
         self.assertIn(u'无法保存', html)
         self.assertEqual(self.state()['aiAntiAirLevel'], 5)
 
+    def test_offline_settings_choose_computer_difficulty(self):
+        html = self.page('settings')
+        self.assertIn(u'<option value="2" selected>标准 · 伤害 100%</option>', html)
+        html = self.page('settings', form=self.form('settings'), operation='aiLevel', level=3)
+        self.assertIn(u'电脑难度已保存', html)
+        self.assertIn(u'<option value="3" selected>困难 · 伤害 115%</option>', html)
+        self.assertEqual(port_store.load_profile(self.path, self.prefs)['aiDifficulty'], 3)
+        for level in (0, 4):
+            html = self.page('settings', form=self.form('settings'), operation='aiLevel', level=level)
+            self.assertIn(u'无法保存', html)
+        self.assertEqual(self.state()['aiDifficulty'], 3)
+
     def test_offline_settings_choose_dispersion_style(self):
         html = self.page('settings')
         self.assertIn(u'<option value="lesta" selected>', html)
