@@ -194,7 +194,13 @@ class FleetVision(OceanVision):
         planes = self.observers(team)
         observers = self.duel.fleet.living(team)
         if self.duel.smoke.puffs:
-            return any(self.flags(target,observer,planes if i==0 else ()) for i,observer in enumerate(observers))
+            # Beyond both ranges a surface ship cannot see the target, with or
+            # without smoke. The first observer still carries the aircraft and
+            # the player still has radar and hydro.
+            reach = self.limits(target)[0]/.03
+            return any(self.flags(target,observer,planes if i==0 else ()) for i,observer in enumerate(observers)
+                       if i==0 or observer.identity==PLAYER or distance(observer.position,target.position)
+                       <= max(reach,ASSURED_SHIP_RANGE*observer.observation[1]))
         if not observers:
             return False
         ship,plane = self.limits(target)

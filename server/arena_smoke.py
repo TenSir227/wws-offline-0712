@@ -130,4 +130,15 @@ class SmokeField(object):
                     if puff.active(self.clock) and puff.intersects(position, position)] or [0.])
 
     def blocks(self, start, end):
-        return any(puff.active(self.clock) and puff.intersects(start, end) for puff in self.puffs)
+        # Most sightlines pass nowhere near a puff. The horizontal bounds
+        # reject those before the exact intersection. The margin keeps rounding
+        # from rejecting a point exactly on the edge.
+        x0, x1 = (start[0], end[0]) if start[0] < end[0] else (end[0], start[0])
+        z0, z1 = (start[2], end[2]) if start[2] < end[2] else (end[2], start[2])
+        for puff in self.puffs:
+            x, _, z = puff.position
+            r = puff.radius+.001
+            if (x0-r <= x <= x1+r and z0-r <= z <= z1+r and
+                    puff.active(self.clock) and puff.intersects(start, end)):
+                return True
+        return False

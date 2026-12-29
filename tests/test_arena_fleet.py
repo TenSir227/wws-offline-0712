@@ -316,6 +316,32 @@ class FleetController(unittest.TestCase):
             self.assertEqual(d.sight.spotted(0,target),expected)
             self.assertEqual(d.sight.is_spotted(0,target),bool(expected))
 
+    def test_smoke_spotting_shortcut_matches_combined_hud_flags(self):
+        import random
+        from arena_consumables import RADAR
+        rng = random.Random(712)
+        d = fleet_scene()
+        d.consumables.items[RADAR] = dict(distShip=180.)
+        spec = dict(radius=15.,height=15.,startDelayTime=0.,lifeTime=1000.,workTime=60.,
+                    spawnPointEffect='',livePointEffect='')
+        d.smoke.start(BOT,0.,(-60.,0.,0.),spec)
+        d.smoke.tick(60.,{BOT:(60.,0.,0.)})
+        seen = [0,0]
+        for turn in range(400):
+            d.clock = 61.+turn
+            d.consumables.ends[RADAR] = d.clock+1. if turn%2 else 0.
+            for state in d.fleet.ships.values():
+                state.driver.position = rng.uniform(-250.,250.),0.,rng.uniform(-250.,250.)
+            for team,identity in ((0,BOT),(0,2002),(1,PLAYER),(1,1002)):
+                target = d.fleet.ships[identity]
+                target.ship = dict(target.ship,visibility=dict(ship=rng.choice((1.,3.,6.)),plane=4.,smoke=rng.choice((0.,2.))))
+                d.sight.profiles[identity] = target.ship['visibility']
+                d.sight.invalidate_contacts()
+                spotted = bool(d.sight.spotted(team,target))
+                self.assertEqual(d.sight.is_spotted(team,target),spotted)
+                seen[spotted] += 1
+        self.assertGreater(min(seen),200)
+
     def test_terrain_ai_spotting_rechecks_contact_after_invalidation(self):
         class TerrainBarrier(object):
             def __init__(self):
