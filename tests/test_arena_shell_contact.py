@@ -96,6 +96,38 @@ class ShellContacts(unittest.TestCase):
         self.assertAlmostEqual(self.stops[0]['pos'][1],0.,places=6)
         self.assertLess(self.stops[0]['pos'][2],-1.)
 
+    def test_waterline_ap_shot_enters_the_water_and_penetrates_the_hull(self):
+        self.d.bot.yaw = math.pi/2.
+        event = self.shoot((0.,0.,-0.80),ammo=1)
+        self.assertTrue(event['flight'].submerged(event['limit']))
+        self.assertTrue(self.resolve(event['at']+.05))
+        self.assertEqual(len(self.e.armor_contacts),1)
+        contact = self.e.armor_contacts[0]
+        self.assertEqual((contact['kind'],contact['section']),('citadel','Cit'))
+        self.assertLess(self.stops[0]['pos'][1],0.)
+        self.assertEqual(self.stops[0]['hitType'],HIT_ENTITY<<2)
+
+    def test_underwater_leg_loses_penetration_with_water_travel(self):
+        self.d.bot.yaw = math.pi/2.
+        # The same waterline shot aimed further short travels longer under
+        # water and reaches the belt too slowly to penetrate.
+        event = self.shoot((0.,0.,-0.82),ammo=1)
+        self.assertFalse(self.resolve(event['at']+.05))
+        self.assertEqual([(c['kind'],c['damage']) for c in self.e.armor_contacts],[('shatter',0)])
+        # Aimed further short still, the fuse runs out before the hull.
+        self.setUp()
+        self.d.bot.yaw = math.pi/2.
+        event = self.shoot((0.,0.,-0.86),ammo=1)
+        self.assert_water(event)
+        self.assertEqual(event['limit'],event['flight'].end)
+        self.assertLess(event['flight'].at(event['flight'].end)[2],-0.779)
+
+    def test_he_landing_in_water_does_not_submerge(self):
+        self.d.bot.yaw = math.pi/2.
+        event = self.shoot((0.,0.,-0.82))
+        self.assertFalse(event['flight'].submerged(event['limit']))
+        self.assert_water(event)
+
     def test_ship_moving_into_spent_path_cannot_be_hit_retroactively(self):
         self.d.bot.position,self.d.bot.yaw = (7.42,0.,-4.),math.pi/2.
         event = self.shoot()

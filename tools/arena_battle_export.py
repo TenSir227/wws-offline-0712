@@ -92,7 +92,8 @@ def export(params):
                 'ammoType','alphaDamage','alphaPiercingHE','bulletDiametr','bulletMass',
                 'bulletSpeed','bulletAirDrag','bulletKrupp','bulletRicochetAt',
                 'bulletAlwaysRicochetAt','bulletCapNormalizeMaxAngle','bulletDetonator',
-                'bulletDetonatorThreshold') if k in obj}
+                'bulletDetonatorThreshold','bulletWaterDrag','bulletUnderwaterDistFactor',
+                'bulletUnderwaterPenetrationFactor','waterRefractionReflectDeltaAngleInterval') if k in obj}
         if info.get('type') == 'Projectile' and obj.get('burnProb',0.) > 0.:
             projectiles[str(obj['id'])] = obj['burnProb']
         if info.get('type') == 'Projectile' and obj.get('uwCritical',0.) > 0.:

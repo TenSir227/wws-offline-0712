@@ -90,8 +90,9 @@ def _shares(parts,section):
 def commit_damage(result,remaining):
     """Spend independent location pools only on the selected impact."""
     shares = result.pop('_shares',())
+    flat = result.pop('_flat',0.)
     if shares:
-        total = 0.
+        total = flat
         for part,hp,amount in shares:
             left = remaining.get(part,hp)
             spent = min(left,amount)
@@ -436,7 +437,7 @@ class HullArmor(object):
             angle = math.degrees(math.acos(min(1.,max(0.,abs(dot(unit,normal))))))
             hits.append(dict(at=at,material=material,plate=self.plates[material],name=name,
                              local=tuple(a+v*at for a,v in zip(origin,unit)),axis=unit,
-                             entering=dot(unit,normal)>0.,
+                             entering=dot(unit,normal)>0.,normal=normal,
                              angle=angle,point=tuple(a+v*at for a,v in zip(start,world_direction))))
         return hits
 
@@ -459,16 +460,17 @@ class HullArmor(object):
                 fraction = min(1.,fraction)
                 along = a+(b-a)*fraction
                 point = flight.at(along)
-                if point[1]<-1.e-6:
+                if point[1]<-1.e-6 and not flight.submerged(along):
                     return None
-                # The finite sweep above is the sole admission criterion.
+                # The finite sweep above is the sole admission criterion,
+                # except for the fused underwater leg of a shell in the sea.
                 # Deeper sections are considered only after a real entry.
                 length = math.sqrt(dot(vector,vector))
                 unit = tuple(v/length for v in vector)
                 angle = math.degrees(math.acos(min(1.,abs(dot(unit,normal)))))
                 entry = tuple(p+v*fraction for p,v in zip(start,vector))
                 hits = [dict(at=0.,point=point,material=material,plate=self.plates[material],
-                             local=entry,axis=unit,entering=dot(unit,normal)>0.,
+                             local=entry,axis=unit,entering=dot(unit,normal)>0.,normal=normal,
                              name=MATERIALS[material&65535],angle=angle)]
                 if interior:
                     exit = tuple(p+v*self.diameter for p,v in zip(entry,unit))

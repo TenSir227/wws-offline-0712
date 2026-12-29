@@ -16,6 +16,10 @@ NATIVE_TIME_SCALE = 2.75
 NATIVE_TRACER_START_DELAY = .25
 FLATTEN = .1
 GRAVITY = 9.8
+WATER_DENSITY = 1000.
+# The elevation solver accepts .04 physical metres of residual at the target,
+# which is about .002 visual height units at the sea surface.
+WATER_RESIDUAL = .002
 SEA_LEVEL_DENSITY = 101325. * .0289644 / (8.31447 * 288.15)
 TEMPERATURE_LAPSE = .0065 / 288.15
 DENSITY_EXPONENT = GRAVITY * .0289644 / (8.31447 * .0065) - 1.
@@ -145,8 +149,57 @@ class ShellPath(object):
         self.dx = (point[0]-origin[0])/length
         self.dz = (point[2]-origin[2])/length
         self.travel = math.expm1(drag*length*METRES_PER_UNIT) if not trajectory and drag else 0.
+        self.sink = None
+        self.end = length
+        self.end_time = delay
+
+    def submerge(self,ammunition,along,roll=0.):
+        """Continue an AP shell below the surface after its first water contact.
+
+        The water arms the fuse: the shell turns toward the horizontal by a
+        deflection inside the weapon's refraction interval, slows with the
+        water drag coefficient and ends where the fuse detonates.
+        """
+        if self.sink is not None or ammunition.get('ammoType')!='AP':
+            return along
+        fuse = ammunition.get('bulletDetonator',0.)
+        drag = _water_drag(ammunition)
+        if fuse<=0. or drag<=0. or along<=0. or self.at(along)[1]>WATER_RESIDUAL:
+            return along
+        interval = ammunition.get('waterRefractionReflectDeltaAngleInterval') or (0.,0.)
+        step = min(1.,along)
+        slope = (self.at(along)[1]-self.at(along-step)[1])/step
+        descent = math.atan(max(0.,-slope))
+        deflection = math.radians(interval[0]+(interval[1]-interval[0])*roll)
+        drop = math.tan(max(0.,descent-deflection))
+        speed = self.speed(along,ammunition)
+        metres = math.log1p(drag*speed*fuse)/drag*ammunition.get('bulletUnderwaterDistFactor',1.)
+        self.sink = dict(along=along,height=self.at(along)[1],drop=drop,speed=speed,drag=drag,
+                         time=self.seconds(along))
+        self.end = along + metres/METRES_PER_UNIT
+        self.end_time = self.seconds(self.end)
+        return self.end
+
+    def submerged(self,along):
+        """True when this point of the path is below the sea surface."""
+        return self.sink is not None and along>self.sink['along']
+
+    def speed(self,along,ammunition=None):
+        """Ground speed in metres per second at this distance along the path."""
+        sink = self.sink
+        if sink is not None and along>sink['along']:
+            return sink['speed']*math.exp(-sink['drag']*(along-sink['along'])*METRES_PER_UNIT)
+        if self.trajectory:
+            return self.trajectory.at_distance(along).speed
+        if ammunition is None:
+            return None
+        return ammunition['bulletSpeed']*math.exp(-self.drag*along*METRES_PER_UNIT)
 
     def seconds(self,along):
+        sink = self.sink
+        if sink is not None and along>sink['along']:
+            metres = (along-sink['along'])*METRES_PER_UNIT
+            return sink['time']+math.expm1(sink['drag']*metres)/(sink['drag']*sink['speed'])/FLIGHT_TIME_SCALE
         if self.trajectory:
             return self.delay*self.trajectory.seconds_at_distance(along)/self.trajectory.seconds
         f = math.expm1(self.drag*along*METRES_PER_UNIT)/self.travel if self.travel else along/self.length
@@ -155,8 +208,13 @@ class ShellPath(object):
     def distance(self,seconds):
         if seconds<=0.:
             return 0.
-        if seconds>=self.delay:
-            return self.length
+        sink = self.sink
+        if sink is not None and seconds>sink['time']:
+            spent = (seconds-sink['time'])*FLIGHT_TIME_SCALE
+            metres = math.log1p(sink['drag']*sink['speed']*spent)/sink['drag']
+            return min(self.end,sink['along']+metres/METRES_PER_UNIT)
+        if seconds>=self.end_time:
+            return self.end
         f = seconds/self.delay
         if self.trajectory:
             return self.trajectory.distance_at_time(f*self.trajectory.seconds)
@@ -165,6 +223,10 @@ class ShellPath(object):
         return f*self.length
 
     def at(self,along):
+        sink = self.sink
+        if sink is not None and along>sink['along']:
+            x,y,z = self.origin
+            return x+self.dx*along,sink['height']-sink['drop']*(along-sink['along']),z+self.dz*along
         x,y,z = self.origin
         if self.trajectory:
             y = self.trajectory.height_at_distance(along)
@@ -191,7 +253,7 @@ class ShellPath(object):
     def segments(self,lo,hi):
         if self.trajectory:
             for along in self.trajectory.breaks(lo,hi):
-                if lo<along<hi:
+                if lo<along<hi and (self.sink is None or along<self.sink['along']):
                     yield along
         yield hi
 
@@ -205,6 +267,33 @@ def native_time_left(seconds):
 def _drag(ammunition):
     radius = .5 * ammunition['bulletDiametr']
     return .5 * math.pi * radius**2 * ammunition['bulletAirDrag'] * SEA_LEVEL_DENSITY / ammunition['bulletMass']
+
+
+WATER_FIELDS = ('bulletWaterDrag', 'bulletUnderwaterDistFactor',
+                'bulletUnderwaterPenetrationFactor', 'waterRefractionReflectDeltaAngleInterval')
+
+
+def require_water_fields(shells):
+    """Reject AP rows exported before the underwater leg parameters existed."""
+    for key in sorted(shells, key=str):
+        row = shells[key]
+        if row.get('ammoType') != 'AP':
+            continue
+        lost = [name for name in WATER_FIELDS if name not in row]
+        if lost:
+            raise ValueError(
+                'AP shell %s lacks %s; regenerate server/data/arena_battle.json with '
+                'tools/arena_battle_export.py and the supplemental ship package'
+                % (key, ', '.join(lost)))
+
+
+def _water_drag(ammunition):
+    # The recorded native sweep in tests/test_arena_sections.py has a 460 mm AP
+    # shell entering water 2.49 m short of the Musashi belt make no contact.
+    # Water deceleration is taken without the air drag's 1/2, which keeps the
+    # fuse travel at 692 m/s at 2.32 m, just inside that recorded gap.
+    radius = .5 * ammunition['bulletDiametr']
+    return math.pi * radius**2 * ammunition['bulletWaterDrag'] * WATER_DENSITY / ammunition['bulletMass']
 
 
 def solve_shell(ammunition, distance, shooter_height, target_height):

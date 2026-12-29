@@ -101,6 +101,152 @@ class TerminalArmor(unittest.TestCase):
         self.assertEqual(shell_result(self.ap,[self.hit(0.)],780.)['kind'],'miss')
 
 
+class ArmorStrategies(unittest.TestCase):
+    def setUp(self):
+        self.ap = dict(ammoType='AP',alphaDamage=14800.,bulletDiametr=.46,bulletMass=1460.,
+                       bulletKrupp=2574.,bulletRicochetAt=45.,bulletAlwaysRicochetAt=60.,
+                       bulletCapNormalizeMaxAngle=6.,bulletDetonator=.033,bulletDetonatorThreshold=77.)
+
+    def hit(self,plate=100.,angle=0.,at=0.,name='Cit_Belt',**extra):
+        row = dict(plate=plate,angle=angle,at=at,name=name,material=65597)
+        row.update(extra)
+        return row
+
+    def resolve(self,hits,strategy='wiki',speed=780.,**options):
+        from arena_armor_style import style
+        return style(strategy).shell_result(self.ap,hits,speed,**options)
+
+    def test_stock_style_keeps_the_original_shell_result(self):
+        hits = [self.hit(25.,0.,0.,'Cas_Belt'),self.hit(100.,75.,2.,'Cit_Belt')]
+        self.assertEqual(self.resolve(hits,'stock'),shell_result(self.ap,hits,780.))
+        self.assertEqual((self.resolve(hits,'stock')['kind'],self.resolve(hits,'stock')['damage']),
+                         ('ricochet',0))
+
+    def test_first_contact_ricochet_deals_no_damage(self):
+        result = self.resolve([self.hit(100.,75.)])
+        self.assertEqual((result['kind'],result['damage']),('ricochet',0))
+
+    def test_ricochet_after_penetration_settles_penetration_and_overpenetration(self):
+        hits = [self.hit(25.,0.,0.,'Cas_Belt'),self.hit(40.,60.,2.,'Cit_Belt')]
+        result = self.resolve(hits)
+        self.assertEqual(result['kind'],'penetration')
+        self.assertEqual(result['damage'],4884+1480)
+        self.assertEqual(sorted(i['kind'] for i in result['instances']),
+                         ['overpenetration','penetration'])
+
+    def test_armed_fuse_stays_lit_through_a_ricochet(self):
+        hits = [self.hit(25.,0.,0.,'Cas_Belt'),self.hit(100.,75.,2.,'Cit_Belt')]
+        result = self.resolve(hits)
+        self.assertEqual(result['kind'],'penetration')
+        self.assertEqual(result['damage'],4884+4884)
+        self.assertEqual(len(result['instances']),2)
+
+    def test_fuse_is_not_lost_when_the_spent_shell_has_no_entered_space(self):
+        hits = [self.hit(100.,0.,0.,'Cas_Belt'),
+                self.hit(100.,0.,.2,'Cas_Belt',entering=False),
+                self.hit(40.,60.,.5,'Cit_Belt')]
+        stock = self.resolve(hits,'stock')
+        wiki = self.resolve(hits)
+        self.assertEqual((stock['kind'],stock['damage']),('ricochet',0))
+        self.assertNotEqual((wiki['kind'],wiki['damage']),('ricochet',0))
+        self.assertEqual(wiki['damage'],1480)
+
+    def test_exit_faces_do_not_ricochet_or_spend_penetration(self):
+        hits = [self.hit(25.,0.,0.,'Cas_Belt'),
+                self.hit(40.,75.,.2,'Cas_Belt',entering=False),
+                self.hit(40.,0.,.4,'Cas_Belt')]
+        stock = self.resolve(hits,'stock')
+        wiki = self.resolve(hits)
+        self.assertEqual((stock['kind'],stock['damage']),('ricochet',0))
+        self.assertEqual((wiki['kind'],wiki['damage']),('overpenetration',1480))
+        # 460 mm AP at 300 m/s penetrates about 236 mm: three 70 mm entry
+        # faces fit, four do not. The back face must not spend thickness.
+        hits = [self.hit(70.,0.,0.,'Cas_Belt',entering=True),
+                self.hit(70.,0.,.2,'Cas_Belt',entering=False),
+                self.hit(70.,0.,.4,'Cas_Belt',entering=True),
+                self.hit(70.,0.,.6,'Cas_Belt',entering=True)]
+        self.assertEqual(self.resolve(hits,'stock',300.)['kind'],'shatter')
+        self.assertEqual(self.resolve(hits,'wiki',300.)['kind'],'overpenetration')
+
+    def test_burst_inside_the_hull_uses_the_last_crossed_compartment(self):
+        from arena_armor_style import style
+        sections = dict(apLimit=0., parts=dict(
+            Cas=dict(boxes=[[9., 9., 9., 10., 10., 10.]], coeff=.33, parent=None,
+                     transmit=0., heal=.33, hp=10000.),
+            Cit=dict(boxes=[[9., 9., 9., 10., 10., 10.]], coeff=1., parent=None,
+                     transmit=0., heal=.1, hp=10000.),
+            St=dict(boxes=[[-1., -1., -1., 1., 1., 1.]], coeff=.33, parent=None,
+                    transmit=0., heal=.33, hp=10000.)))
+        hits = [self.hit(100., 0., 0., 'Cas_Belt'),
+                self.hit(100., 0., .2, 'Cas_Belt', entering=False),
+                self.hit(40., 0., 2., 'Cit_Belt')]
+        stock = style('stock').shell_result(self.ap, hits, 780., sections=sections)
+        wiki = style('wiki').shell_result(self.ap, hits, 780., sections=sections)
+        self.assertEqual((stock['kind'], stock['damage']), ('overpenetration', 1480))
+        self.assertEqual((wiki['kind'], wiki['damage'], wiki['section']),
+                         ('penetration', 4884, 'Cas'))
+
+    def test_burst_inside_a_compartment_box_wins_when_the_stack_is_empty(self):
+        from arena_armor_style import style
+        sections = dict(apLimit=0., parts=dict(
+            Cas=dict(boxes=[[9., 9., 9., 10., 10., 10.]], coeff=.33, parent=None,
+                     transmit=0., heal=.33, hp=10000.),
+            St=dict(boxes=[[-1., -1., -1., 1., 1., 1.]], coeff=.33, parent=None,
+                    transmit=0., heal=.33, hp=10000.)))
+        hits = [self.hit(100., 0., 0., 'Cas_Belt', local=(-.75, .05, 0.), axis=(1., 0., 0.)),
+                self.hit(100., 0., .2, 'Cas_Belt', entering=False, local=(-.75, .05, 0.),
+                         axis=(1., 0., 0.)),
+                self.hit(40., 0., 2., 'Cit_Belt', local=(-.75, .05, 0.), axis=(1., 0., 0.))]
+        wiki = style('wiki').shell_result(self.ap, hits, 780., sections=sections)
+        self.assertEqual((wiki['kind'], wiki['damage'], wiki['section']),
+                         ('penetration', 4884, 'St'))
+
+    def test_normalization_turns_the_flight_path_toward_the_plate_normal(self):
+        import math
+        from arena_armor_style import style
+        n1 = (math.cos(math.radians(40.)), math.sin(math.radians(40.)), 0.)
+        n2 = (math.cos(math.radians(47.)), math.sin(math.radians(47.)), 0.)
+        hits = [self.hit(25., 40., 0., 'Cas_Belt', normal=n1, axis=(1., 0., 0.)),
+                self.hit(100., 47., 2., 'Cit_Belt', normal=n2, axis=(1., 0., 0.))]
+        stock = style('stock').shell_result(self.ap, hits, 780., roll=.02)
+        wiki = style('wiki').shell_result(self.ap, hits, 780., roll=.02)
+        self.assertEqual((stock['kind'], stock['damage']), ('ricochet', 0))
+        self.assertEqual((wiki['kind'], wiki['damage']), ('overpenetration', 1480))
+
+    def test_ricochets_after_penetration_continue_until_the_shell_exits(self):
+        from arena_armor_style import style
+
+        class Hull(object):
+            diameter = 10.
+            plates = {65597: 40.}
+
+            def __init__(self, rows):
+                self.rows = list(rows)
+                self.starts = []
+
+            def trace(self, start, end, position, yaw):
+                self.starts.append(start)
+                return [dict(row) for row in self.rows.pop(0)] if self.rows else []
+
+        def row(at, local):
+            return dict(at=at, material=65597, plate=40., name='Cit_Belt', local=local,
+                        axis=(.5, -.866, 0.), entering=True, normal=(1., 0., 0.), angle=60.)
+
+        hits = [self.hit(25., 0., 0., 'Cas_Belt', local=(0., 0., 0.), axis=(1., 0., 0.)),
+                self.hit(40., 60., 2., 'Cit_Belt', local=(2., 0., 0.), axis=(1., 0., 0.),
+                         normal=(.5, .866, 0.))]
+        armor = Hull([[row(1., (2.5, -.866, 0.))]])
+        result = style('wiki').shell_result(self.ap, hits, 780., armor=armor)
+        self.assertEqual(len(armor.starts), 2)
+        self.assertEqual(result['damage'], 4884 + 4884 + 1480)
+        self.assertEqual([i['kind'] for i in result['instances']],
+                         ['penetration', 'penetration', 'overpenetration'])
+
+    def test_unknown_armor_style_is_rejected(self):
+        from arena_armor_style import style
+        self.assertRaises(ValueError,style,'unknown')
+
+
 class OriginalHullIntegration(unittest.TestCase):
     def setUp(self):
         from arena_effects import CATALOG,Effects
