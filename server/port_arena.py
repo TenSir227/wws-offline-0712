@@ -11,6 +11,7 @@ from arena_air import AirWing, CATALOG as AIR_DECKS
 from arena_armor import HullArmor
 from arena_duel import Duel
 import arena_dispersion
+import arena_armor_style
 from arena_effects import loadout,spawn_positions,spawn_yaws,fleet_spawn_positions,armor_belt_fixture,distance
 import arena_weather
 import arena_skills
@@ -392,6 +393,7 @@ class Arena(object):
         self.ship=None
         self.shell_dispersion={}
         self.dispersion_style=port_modifiers.DEFAULT_DISPERSION_STYLE
+        self.armor_style=port_modifiers.DEFAULT_ARMOR_STYLE
         self.extras=[]
         self.preloaded_armor={}
         self.armor_preload=iter(())
@@ -439,6 +441,7 @@ class Arena(object):
             state=port_store.read(self.db)
             self.shell_dispersion=port_modifiers.dispersion_overrides(state)
             self.dispersion_style=port_modifiers.dispersion_style(state)
+            self.armor_style=port_modifiers.armor_style(state)
             self.enemy_level=port_modifiers.ai_level(state)
             self.ship=native_ship(state,sid)
             self.ship['playerName']=player_name_bytes(state)
@@ -675,6 +678,7 @@ class Arena(object):
             self.duel=Duel(self.w,self.ship,self.bot,self.air)
         self.duel.step_interval=1./SIMULATION_HZ
         self.duel.effects.dispersion_style=arena_dispersion.style(self.dispersion_style)
+        self.duel.effects.armor_style=arena_armor_style.style(self.armor_style)
         self.preloaded_armor.clear()
         self.armor_preload=iter(())
         self.initial_routes=iter(())

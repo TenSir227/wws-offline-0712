@@ -17,6 +17,8 @@ MAX_DISPERSION = 300
 DISPERSION_STYLES = (('lesta', '莱斯塔'), ('wargaming', 'Wargaming'),
                      ('wargaming2', 'Wargaming（两次）'))
 DEFAULT_DISPERSION_STYLE = 'lesta'
+ARMOR_STYLES = (('stock', '原版'), ('wiki', '按 Wiki 修正'))
+DEFAULT_ARMOR_STYLE = 'stock'
 AI_AA_LEVELS = ((1, '很弱', .25), (2, '较弱', .5), (3, '标准', 1.),
                 (4, '较强', 1.5), (5, '很强', 2.))
 DEFAULT_AI_AA_LEVEL = 3
@@ -53,6 +55,13 @@ def dispersion_style(state):
     key = state.get('dispersionStyle', DEFAULT_DISPERSION_STYLE)
     if key not in dict(DISPERSION_STYLES):
         raise ValueError('Unknown dispersion style')
+    return key
+
+
+def armor_style(state):
+    key = state.get('armorStyle', DEFAULT_ARMOR_STYLE)
+    if key not in dict(ARMOR_STYLES):
+        raise ValueError('Unknown armor style')
     return key
 
 
@@ -111,6 +120,15 @@ def apply(state, params):
         else:
             state['dispersionStyle'] = key
         return '散布风格已保存，下次出战生效。'
+    if operation == 'armorStyle':
+        key = _field(params, 'style')
+        if key not in dict(ARMOR_STYLES):
+            raise ValueError('Unknown armor style')
+        if key == DEFAULT_ARMOR_STYLE:
+            state.pop('armorStyle', None)
+        else:
+            state['armorStyle'] = key
+        return '穿甲结算风格已保存，下次出战生效。'
 
     sid = _integer(params, 'ship', 0xffffffff)
     ship = port_ships.SHIPS.get(sid)

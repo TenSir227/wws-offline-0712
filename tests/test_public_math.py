@@ -63,6 +63,43 @@ class GunneryTests(unittest.TestCase):
         self.assertIsInstance(twice, spread.WargamingDispersion)
         self.assertRaises(ValueError, spread.style, 'unknown')
 
+    def test_ap_shell_entering_water_turns_flatter_and_is_slowed_by_water_drag(self):
+        ammo = dict(self.ammo, ammoType='AP', bulletWaterDrag=10., bulletDetonator=.033,
+                    bulletUnderwaterDistFactor=.8, bulletUnderwaterPenetrationFactor=.9,
+                    waterRefractionReflectDeltaAngleInterval=[2., 6.])
+        arc = shell.solve_shell(ammo, 200., 1., 0.)
+        flight = shell.ShellPath((0., 1., 0.), (0., 0., 200.), 200., arc.pitch, arc,
+                                 max(.3, arc.seconds), shell._drag(ammo))
+        entry = flight.at(200.)
+        self.assertLess(entry[1], 1.e-6)
+        air = math.degrees(math.atan(flight.at(199.)[1]-entry[1]))
+        end = flight.submerge(ammo, 200., 0.)
+        self.assertTrue(200.05 < end < 200.2)
+        self.assertLess(flight.at(end)[1], entry[1])
+        wet = math.degrees(math.atan((entry[1]-flight.at(200.05)[1])/.05))
+        self.assertAlmostEqual(wet, air-2., delta=.1)
+        self.assertLess(flight.speed(end), .2*flight.speed(200.))
+        self.assertAlmostEqual(flight.distance(flight.seconds(200.05)), 200.05, places=6)
+        flat = shell.ShellPath((0., 1., 0.), (0., 0., 200.), 200., arc.pitch, arc,
+                               max(.3, arc.seconds), shell._drag(ammo))
+        flat.submerge(ammo, 200., 1.)
+        self.assertAlmostEqual(flat.at(200.05)[1], flat.at(200.)[1], places=9)
+
+    def test_ap_shells_must_carry_the_water_parameters(self):
+        full = dict(ammoType='AP', bulletWaterDrag=10., bulletUnderwaterDistFactor=.8,
+                    bulletUnderwaterPenetrationFactor=.9,
+                    waterRefractionReflectDeltaAngleInterval=[2., 6.])
+        shell.require_water_fields({'1': full})
+        shell.require_water_fields({'2': dict(ammoType='HE')})
+        for field in ('bulletWaterDrag', 'bulletUnderwaterDistFactor',
+                      'bulletUnderwaterPenetrationFactor',
+                      'waterRefractionReflectDeltaAngleInterval'):
+            broken = dict(full)
+            broken.pop(field)
+            with self.assertRaises(ValueError) as caught:
+                shell.require_water_fields({'1': broken})
+            self.assertIn(field, str(caught.exception))
+
     def test_wargaming_draw_matches_reverse_engineered_sigma_quantiles(self):
         rng = random.Random(1219756)
         strategy = spread.style('wargaming')

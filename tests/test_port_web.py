@@ -218,6 +218,21 @@ class PortWebTests(unittest.TestCase):
                   style='lesta')
         self.assertNotIn('dispersionStyle', self.state())
 
+    def test_offline_settings_choose_armor_style(self):
+        html = self.page('settings')
+        self.assertIn(u'<option value="stock" selected>', html)
+        html = self.page('settings', form=self.form('settings'), operation='armorStyle',
+                         style='wiki')
+        self.assertIn(u'穿甲结算风格已保存', html)
+        self.assertEqual(port_store.load_profile(self.path, self.prefs)['armorStyle'], 'wiki')
+        self.assertIn(u'<option value="wiki" selected>', html)
+        html = self.page('settings', form=self.form('settings'), operation='armorStyle',
+                         style='unknown')
+        self.assertIn(u'无法保存', html)
+        self.assertEqual(self.state()['armorStyle'], 'wiki')
+        self.page('settings', form=self.form('settings'), operation='armorStyle', style='stock')
+        self.assertNotIn('armorStyle', self.state())
+
     def test_player_name_is_validated_saved_and_read_as_unicode(self):
         from native_bootstrap import player_name, player_name_bytes
         name = u'海风 07'

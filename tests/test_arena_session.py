@@ -130,6 +130,15 @@ class Session(unittest.TestCase):
         self.assertEqual(d.effects.dispersion_style,
                          arena_dispersion.style('wargaming'))
 
+    def test_profile_armor_style_reaches_the_battle_effects(self):
+        from arena_armor_style import style as armor_style
+        state = port_store.read(self.db)
+        state['armorStyle'] = 'wiki'
+        with self.db:
+            port_store.save(self.db, state)
+        d = self.play()
+        self.assertEqual(d.effects.armor_style, armor_style('wiki'))
+
     def test_profile_difficulty_reaches_enemy_ships_in_a_fleet_battle(self):
         os.environ['WWS0712_QA_FLEET']='1'
         state = port_store.read(self.db)

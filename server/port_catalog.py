@@ -208,8 +208,8 @@ def results_page(state):
 
 
 def settings_page(state,nonce):
-    from port_modifiers import (AI_AA_LEVELS, CURRENCIES, MAX_BALANCE, MAX_DISPERSION, PLAYER_NAME_MAX,
-                                DISPERSION_STYLES, ai_aa_level, ai_level, dispersion, dispersion_overrides,
+    from port_modifiers import (AI_AA_LEVELS, ARMOR_STYLES, CURRENCIES, MAX_BALANCE, MAX_DISPERSION, PLAYER_NAME_MAX,
+                                DISPERSION_STYLES, ai_aa_level, ai_level, armor_style, dispersion, dispersion_overrides,
                                 dispersion_style, has_main_battery)
     from arena_tactics import LEVELS
     from port_web import title
@@ -247,6 +247,9 @@ def settings_page(state,nonce):
     style_options=''.join('<option value="%s"%s>%s</option>' % (
                           key,' selected' if key==dispersion_style(state) else '',label)
                           for key,label in DISPERSION_STYLES)
+    armor_options=''.join('<option value="%s"%s>%s</option>' % (
+                          key,' selected' if key==armor_style(state) else '',label)
+                          for key,label in ARMOR_STYLES)
     return ('''<section class="guideText localSettings"><h1>设置</h1><h2>玩家资料</h2>%s
         <label>玩家名字 <input name="name" value="%s" minlength="2" maxlength="%d" required></label>
         <button type="submit">保存名字</button></form><h2>内置修改器</h2>
@@ -264,6 +267,9 @@ def settings_page(state,nonce):
         <h4>散布风格</h4><p>选择散布风格，按存档保存，下次出战生效。莱斯塔保持现有单次结算；Wargaming 在锁定目标时把升级品与战斗指令的散布修正结算三次，Wargaming（两次）改结算两次；两者未锁定、电脑舰和副炮仍按一次。与上方散布倍率互不影响。</p>%s
         <label>散布风格 <select name="style">%s</select></label>
         <button type="submit">保存散布风格</button></form>
+        <h4>穿甲结算</h4><p>选择 AP 穿甲与引信结算风格，按存档保存，下次出战生效。原版保持现有实现；按 Wiki 修正按官方规则结算引信触发、穿甲后跳弹与过穿。</p>%s
+        <label>穿甲结算风格 <select name="style">%s</select></label>
+        <button type="submit">保存穿甲结算风格</button></form>
         <h3>电脑难度</h3><p>影响多舰战斗中敌方电脑舰的反应时间、瞄准误差和直接命中伤害，下次出战生效。友军固定为标准。</p>%s
         <label>难度 <select name="level">%s</select></label>
         <button type="submit">保存电脑难度</button></form>
@@ -283,7 +289,7 @@ def settings_page(state,nonce):
         form('currency'),currency_options,MAX_BALANCE,form('research'),ship_options(True),
         form('dispersion'),ship_options(False),MAX_DISPERSION,dispersion(state,state['activeShip']),
         '<h4>已修改舰船</h4><ul>'+overrides+'</ul>' if overrides else '',form('dispersionStyle'),style_options,
-        form('aiLevel'),level_options,form('aiAA'),aa_options))
+        form('armorStyle'),armor_options,form('aiLevel'),level_options,form('aiAA'),aa_options))
 
 
 def render(state,page,nonce,message=''):
