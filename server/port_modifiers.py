@@ -6,6 +6,7 @@ import re
 
 import port_ships
 from arena_effects import CATALOG, PLAYER_MAIN_DISPERSION
+from arena_tactics import DEFAULT_LEVEL, LEVELS
 
 
 CURRENCIES = (('credits','银币'), ('gold','金币'), ('freeXP','全局经验'),
@@ -73,6 +74,11 @@ def ai_aa_multiplier(state):
     return AI_AA_LEVELS[ai_aa_level(state)-1][2]
 
 
+def ai_level(state):
+    level = state.get('aiDifficulty')
+    return level if type(level) in (int, long) and 1 <= level <= len(LEVELS) else DEFAULT_LEVEL
+
+
 def has_main_battery(sid, ship):
     modules = port_ships._installed(ship, b'')
     return str(modules.get('_Artillery')) in CATALOG['ships'].get(str(sid), {}).get(str(modules.get('_Hull')), {})
@@ -99,6 +105,12 @@ def apply(state, params):
             raise ValueError('Invalid AI anti-air level')
         state['aiAntiAirLevel'] = level
         return '电脑舰防空火力已保存，下次出战生效。'
+    if operation == 'aiLevel':
+        level = _integer(params, 'level', len(LEVELS))
+        if level < 1:
+            raise ValueError('Invalid difficulty level')
+        state['aiDifficulty'] = level
+        return '电脑难度已保存，下次出战生效。'
     if operation == 'dispersionStyle':
         key = _field(params, 'style')
         if key not in dict(DISPERSION_STYLES):

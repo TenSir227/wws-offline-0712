@@ -209,8 +209,9 @@ def results_page(state):
 
 def settings_page(state,nonce):
     from port_modifiers import (AI_AA_LEVELS, ARMOR_STYLES, CURRENCIES, MAX_BALANCE, MAX_DISPERSION, PLAYER_NAME_MAX,
-                                DISPERSION_STYLES, ai_aa_level, armor_style, dispersion, dispersion_overrides,
+                                DISPERSION_STYLES, ai_aa_level, ai_level, armor_style, dispersion, dispersion_overrides,
                                 dispersion_style, has_main_battery)
+    from arena_tactics import LEVELS
     from port_web import title
 
     ships = sorted(port_ships.SHIPS.items(), key=lambda pair: (pair[1]['nation'],pair[1]['level'],pair[1]['index']))
@@ -240,6 +241,9 @@ def settings_page(state,nonce):
     aa_options=''.join('<option value="%d"%s>%s · %d%%</option>' % (
                        level,' selected' if level==ai_aa_level(state) else '',label,int(factor*100))
                        for level,label,factor in AI_AA_LEVELS)
+    level_options=''.join('<option value="%d"%s>%s · 伤害 %d%%</option>' % (
+                          level,' selected' if level==ai_level(state) else '',row['label'],round(row['damage']*100))
+                          for level,row in enumerate(LEVELS,1))
     style_options=''.join('<option value="%s"%s>%s</option>' % (
                           key,' selected' if key==dispersion_style(state) else '',label)
                           for key,label in DISPERSION_STYLES)
@@ -266,6 +270,9 @@ def settings_page(state,nonce):
         <h4>穿甲结算</h4><p>选择 AP 穿甲与引信结算风格，按存档保存，下次出战生效。原版保持现有实现；按 Wiki 修正按官方规则结算引信触发、穿甲后跳弹与过穿。</p>%s
         <label>穿甲结算风格 <select name="style">%s</select></label>
         <button type="submit">保存穿甲结算风格</button></form>
+        <h3>电脑难度</h3><p>影响多舰战斗中敌方电脑舰的反应时间、瞄准误差和直接命中伤害，下次出战生效。友军固定为标准。</p>%s
+        <label>难度 <select name="level">%s</select></label>
+        <button type="submit">保存电脑难度</button></form>
         <h3>电脑舰防空火力</h3><p>适用于敌我电脑舰，下次出战生效。</p>%s
         <label>强度 <select name="level">%s</select></label>
         <button type="submit">保存防空火力</button></form>
@@ -281,7 +288,8 @@ def settings_page(state,nonce):
         form('playerName'),cgi.escape(player_name(state),quote=True),PLAYER_NAME_MAX,
         form('currency'),currency_options,MAX_BALANCE,form('research'),ship_options(True),
         form('dispersion'),ship_options(False),MAX_DISPERSION,dispersion(state,state['activeShip']),
-        '<h4>已修改舰船</h4><ul>'+overrides+'</ul>' if overrides else '',form('dispersionStyle'),style_options,form('armorStyle'),armor_options,form('aiAA'),aa_options))
+        '<h4>已修改舰船</h4><ul>'+overrides+'</ul>' if overrides else '',form('dispersionStyle'),style_options,
+        form('armorStyle'),armor_options,form('aiLevel'),level_options,form('aiAA'),aa_options))
 
 
 def render(state,page,nonce,message=''):

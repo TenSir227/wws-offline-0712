@@ -139,6 +139,20 @@ class Session(unittest.TestCase):
         d = self.play()
         self.assertEqual(d.effects.armor_style, armor_style('wiki'))
 
+    def test_profile_difficulty_reaches_enemy_ships_in_a_fleet_battle(self):
+        os.environ['WWS0712_QA_FLEET']='1'
+        state = port_store.read(self.db)
+        state['aiDifficulty'] = 1
+        with self.db:
+            port_store.save(self.db, state)
+        self.queue()
+        for dt in (3.,.6,.75):self.tick(dt)
+        self.send(146)
+        self.send(149,struct.pack('<I',1))
+        self.send(138)
+        d = self.arena.duel
+        self.assertEqual(d.damage_base, dict((key,.7) for key,ship in d.fleet.ships.items() if ship.team))
+
     def test_surviving_ally_can_be_watched_only_after_player_sinks(self):
         os.environ['WWS0712_QA_FLEET']='1'
         self.queue()
