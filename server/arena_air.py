@@ -205,9 +205,17 @@ def _strafe_exposure(start, yaw, target, advance, seconds, area):
     return max(0.,end-begin)*seconds
 
 
-def _dive_pattern(target,yaw,params,manual,count,disrupted=False):
+def _blend(normal,disrupted,factor):
+    """factor 1 = fully disrupted by enemy AA, 0 = undisturbed."""
+    if isinstance(normal,(list,tuple)):
+        return [a+(b-a)*factor for a,b in zip(normal,disrupted)]
+    return normal+(disrupted-normal)*factor
+
+
+def _dive_pattern(target,yaw,params,manual,count,disrupted=False,factor=1.,scale=1.):
     """Repeatable pattern inside the aircraft's own displayed ellipse."""
-    width,length = params['disruptedEllipse' if disrupted else 'ellipse'][manual]
+    width,length = _blend(params['ellipse'][manual],params['disruptedEllipse'][manual],factor if disrupted else 0.)
+    width,length = width*scale,length*scale
     points = []
     for i in xrange(count):
         radius = math.sqrt((i+.5)/count)
@@ -216,20 +224,43 @@ def _dive_pattern(target,yaw,params,manual,count,disrupted=False):
     return points
 
 
-def _torpedo_pattern(release,yaw,params,manual,count,disrupted=False):
+def _torpedo_pattern(release,yaw,params,manual,count,disrupted=False,factor=1.,scale=1.):
     """Match the aim overlay and the actual model at each formationPlace."""
     # m923f4c55.getTorpedoingZone / getTorpedoDropPoint, no random jitter.
     # Sort only to assign lanes, then send both lists in original slot order.
     slots = TORPEDO_SLOTS[params['formation']]
     positions,aims = [None]*count,[None]*count
     step = params['interval'][manual]*params['attack']*SCALE
+    spread = scale*_blend(params['spread'][manual],params['disruptedSpread'][manual],factor if disrupted else 0.)
     for rank,i in enumerate(sorted(range(count),key=lambda i:slots[i][1],reverse=True)):
         forward,across = slots[i]
-        offset = ((count-1)*.5-rank)*params['disruptedSpread' if disrupted else 'spread'][manual]/count
+        offset = ((count-1)*.5-rank)*spread/count
         start = shift(release,yaw,forward-FORMATION_ORIGIN,across,-params['depth'])
         aims[i] = shift(release,yaw,params['aimDistance'],offset)
         positions[i] = shift(start,direction(start,aims[i]),step*i,0.,start[1])
     return positions,aims
+
+
+def drop_readout(params,manual=0,disrupted=False,factor=1.,scale=1.,metres_per_unit=30.):
+    """Effective drop metrics for UI display and tests (single source of truth).
+
+    Returns a dict with:
+      - dive: width/length in scene units and metres
+      - torpedo: arming_s (seconds), speed_kt, arming_m, spread and spread_m
+    """
+    blend_f = factor if disrupted else 0.
+    if 'ellipse' in params:
+        w,l = _blend(params['ellipse'][manual],params['disruptedEllipse'][manual],blend_f)
+        w,l = w*scale,l*scale
+        return dict(kind='Dive',width=w,length=l,
+                    width_m=w*metres_per_unit,length_m=l*metres_per_unit)
+    spread = scale*_blend(params['spread'][manual],params['disruptedSpread'][manual],blend_f)
+    arming_s = float(params.get('arming',0.))
+    speed_kt = float(params.get('speed',0.))
+    arming_units = arming_s*speed_kt*SCALE
+    return dict(kind='Bomber',arming_s=arming_s,speed_kt=speed_kt,
+                arming_units=arming_units,arming_m=arming_units*metres_per_unit,
+                spread=spread,spread_m=spread*metres_per_unit)
 
 
 def _launch(w, out, group, ship, yaw):
@@ -397,6 +428,9 @@ class AirWing(object):
         self.aa = True
         self.aa_factor = self.instruction_aa = 1.
         self.ai_aa_multiplier = 1.
+        self.aim_auto = False   # auto attacks use the manual-drop pattern
+        self.aim_disrupt = 1.   # 1 normal, .5 half, 0 enemy AA no longer spreads drops
+        self.aim_scale = 1.     # global drop-spread multiplier
         self.aircraft_health_factor = 1.
         self.aircraft_recovery = 0.
         self.deck_closed = False
@@ -1334,14 +1368,19 @@ class AirWing(object):
         # during the final approach must not silently resize that ellipse.
         disrupted = s.get('disrupted',self.threat is group or bool(group.get('attackers')))
         s['disrupted'] = disrupted
+        eff_manual = 1 if self.aim_auto else manual
+        eff_disrupted = bool(disrupted and self.aim_disrupt>0.)
         if kind=='Dive':
-            points = _dive_pattern(target,yaw,params,manual,count,disrupted)
-            out.append(w.method('Avatar','receive_prepareBombing',[key,disrupted,manual,points]))
+            points = _dive_pattern(target,yaw,params,eff_manual,count,disrupted,
+                                   self.aim_disrupt,self.aim_scale)
+            out.append(w.method('Avatar','receive_prepareBombing',[key,eff_disrupted,eff_manual,points]))
         else:
-            points,s['aims'] = _torpedo_pattern(release,yaw,params,manual,count,disrupted)
-            out.append(w.method('Avatar','receive_startTorpedo',[key,disrupted,manual,points]))
+            points,s['aims'] = _torpedo_pattern(release,yaw,params,eff_manual,count,disrupted,
+                                                self.aim_disrupt,self.aim_scale)
+            out.append(w.method('Avatar','receive_startTorpedo',[key,eff_disrupted,eff_manual,points]))
         out.append(w.method('Avatar','receive_bombDropped',[key]))
-        s.update(phase='dropping',points=points,until=self.clock+params['releaseTime'][manual])
+        s.update(phase='dropping',points=points,eff_manual=eff_manual,eff_disrupted=eff_disrupted,
+                 until=self.clock+params['releaseTime'][manual])
 
     def _release(self,w,out,group):
         release,target,yaw,delay = group['lock']
@@ -1356,7 +1395,8 @@ class AirWing(object):
         out.append(w.method('Avatar','receive_squadronFormation',[key,form]))
         if group['kind']=='Dive':
             if len(points)!=len(s['points']):
-                out.append(w.method('Avatar','receive_prepareBombing',[key,s['disrupted'],manual,points]))
+                out.append(w.method('Avatar','receive_prepareBombing',
+                                    [key,s.get('eff_disrupted',s['disrupted']),s.get('eff_manual',manual),points]))
             out.append(w.method('Avatar','receive_startBombing',[key,(0.,0.,0.)]))
             if self.effects:
                 damage = max(1,int(.245*s.get('target_full',self.enemy_full)/group['maximum']))

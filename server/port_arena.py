@@ -472,6 +472,7 @@ class Arena(object):
                                                            self.ship,self.bot,self.extras)
             self.air=AirWing(sid,dict(state['ships'])[sid])
             self.air.ai_aa_multiplier=port_modifiers.ai_aa_multiplier(state)
+            self.air.aim_auto,self.air.aim_disrupt,self.air.aim_scale=port_modifiers.carrier_aim(state)
             if not self.random_battle:
                 names = {extra['name'][1:-1] for extra in self.extras}
                 self.bot = dict(self.bot,name=':%s:' % random.choice([n for n in BOT_NAMES if n not in names]))
