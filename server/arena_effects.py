@@ -3,14 +3,17 @@ import json
 import math
 import random
 from arena_dispersion import ellipse, style as dispersion_style
+from arena_armor_style import style as armor_style
 import os
 from collections import Counter
-from arena_ballistics import METRES_PER_UNIT, FLIGHT_TIME_SCALE, native_time_left, solve_shell, ShellPath
+from arena_ballistics import METRES_PER_UNIT, FLIGHT_TIME_SCALE, native_time_left, solve_shell, ShellPath, require_water_fields
 from ship_extensions import extend
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'arena_battle.json'), 'rb') as f:
     CATALOG = json.load(f)
 extend(CATALOG, 'battle')
+require_water_fields(CATALOG['shells'])
+require_water_fields(CATALOG['bombs'])
 
 def bind_sections():
     """Bind data to the fitted module. One mesh can serve several ships."""
@@ -253,6 +256,7 @@ class Effects(object):
         self.damage_factors = {}
         self.main_dispersion = {}
         self.dispersion_style = dispersion_style('lesta')
+        self.armor_style = armor_style('stock')
         self.dispersion_rng = random.Random()
         self.track_potential = False
         self.potential = 0.
@@ -353,10 +357,12 @@ class Effects(object):
                 if land and water and path*land[0]>water[0]:
                     land = None
                 limit = path*land[0] if land else (water[0] if water else path)
+                if land is None and ammunition:
+                    limit = flight.submerge(ammunition,limit,((self.serial % 65535 + 1)*.61803398875) % 1.)
                 land_at = now+flight.seconds(limit) if land else None
                 approach = now+flight.seconds(max(0.,path-SHELL_CONTACT_APPROACH))
                 key = self._add(owner.identity, MAIN if secondary is None else SECONDARY,
-                                power,0.,water[1] if water else point,now+(flight.seconds(water[0]) if water else delay),
+                                power,0.,water[1] if water else point,now+flight.seconds(limit),
                                 source,True,item=item,approach=approach,origin=pos,flight=flight,limit=limit,
                                 land=land[1] if land else None,land_at=land_at,
                                 born=now,path=path,trajectory=trajectory,axis=axis,boosted=boosted)
@@ -501,18 +507,19 @@ class Effects(object):
         point = crossings[0]['point']
         if not self.armored:
             return point,True,event['power'],None
-        speed = (flight.trajectory.at_distance(travel).speed if flight.trajectory else
-                 ammo['bulletSpeed']*math.exp(-flight.drag*travel*BALLISTIC_METRES_PER_UNIT))
+        speed = flight.speed(travel, ammo)
+        if flight.submerged(travel):
+            ammo = dict(ammo,bulletKrupp=ammo.get('bulletKrupp',0.)*ammo.get('bulletUnderwaterPenetrationFactor',1.))
         return self._score_armor(event,other,ammo,crossings,speed)
 
     def _score_armor(self,event,other,ammunition,crossings,speed):
-        from arena_armor import shell_result
         plate = next((hit for hit in crossings if hit['plate']>0.),None)
         if plate is None:
             return None
-        result = shell_result(ammunition,crossings,speed,(event['shot']*.61803398875)%1.,
-                              bomb=event['kind']==BOMB,sections=other.armor.sections,
-                              factor=self.damage_factors.get(event['owner'],1.))
+        result = self.armor_style.shell_result(ammunition,crossings,speed,(event['shot']*.61803398875)%1.,
+                                               bomb=event['kind']==BOMB,sections=other.armor.sections,
+                                               factor=self.damage_factors.get(event['owner'],1.),
+                                               armor=other.armor)
         result.update(owner=event['owner'],target=other.identity,item=event['item'],
                       speed=speed,source=event['source'],weapon=event['kind'])
         return plate['point'],result['kind']!='miss',result['damage'],result
@@ -691,7 +698,7 @@ class Effects(object):
                 if 'flight' in event:
                     flight = event['flight']
                     along = travel/max(1.e-9,math.hypot(flight.dx,flight.dz))
-                    when = event['born']+flight.seconds(min(along,flight.length))
+                    when = event['born']+flight.seconds(min(along,flight.end))
                 elif 'vector' in event:
                     vx,_,vz = event['vector']
                     when = event['born']+travel/max(1.e-9,math.hypot(vx,vz))
