@@ -208,9 +208,10 @@ def results_page(state):
 
 
 def settings_page(state,nonce):
-    from port_modifiers import (AI_AA_LEVELS, CURRENCIES, MAX_BALANCE, MAX_DISPERSION, PLAYER_NAME_MAX,
-                                DISPERSION_STYLES, ai_aa_level, dispersion, dispersion_overrides,
-                                dispersion_style, has_main_battery)
+    from port_modifiers import (AI_AA_LEVELS, CARRIER_DISRUPT_LEVELS, CURRENCIES, MAX_BALANCE,
+                                MAX_DISPERSION, PLAYER_NAME_MAX, DISPERSION_STYLES, ai_aa_level,
+                                carrier_aim, dispersion, dispersion_overrides, dispersion_style,
+                                has_main_battery)
     from port_web import title
 
     ships = sorted(port_ships.SHIPS.items(), key=lambda pair: (pair[1]['nation'],pair[1]['level'],pair[1]['index']))
@@ -243,6 +244,55 @@ def settings_page(state,nonce):
     style_options=''.join('<option value="%s"%s>%s</option>' % (
                           key,' selected' if key==dispersion_style(state) else '',label)
                           for key,label in DISPERSION_STYLES)
+    aim_auto,aim_disrupt,aim_scale = carrier_aim(state)
+    disrupt_options=''.join('<option value="%d"%s>%d%%</option>' % (
+                            v,' selected' if int(round(aim_disrupt*100))==v else '',v)
+                            for v in CARRIER_DISRUPT_LEVELS)
+    carrier_preview=''
+    active_sid=state.get('activeShip')
+    active_ship=port_ships.SHIPS.get(active_sid)
+    if active_ship and active_ship.get('species')=='AirCarrier':
+        try:
+            import arena_air
+            from arena_ballistics import METRES_PER_UNIT
+            spec=arena_air.CATALOG.get(str(active_sid)) or {}
+            rows_html,seen=[],set()
+            for _,meta in sorted(spec.get('icons',{}).items()):
+                kind,plane_id=meta[0],str(meta[1])
+                if kind not in ('Bomber','Dive'):
+                    continue
+                params=arena_air.FLIGHT_DATA.get('planes',{}).get(plane_id)
+                if not params:
+                    continue
+                auto_r=arena_air.drop_readout(params,1 if aim_auto else 0,False,aim_disrupt,aim_scale,METRES_PER_UNIT)
+                man_r=arena_air.drop_readout(params,1,False,aim_disrupt,aim_scale,METRES_PER_UNIT)
+                dis_r=arena_air.drop_readout(params,1,True,aim_disrupt,aim_scale,METRES_PER_UNIT)
+                if kind=='Bomber':
+                    row=('<tr><td>鱼雷机</td><td>%.1f 秒（约 %.0f m / %.0f 节）</td><td>%.0f m</td><td>%.0f m</td><td>%.0f m</td></tr>' % (
+                        auto_r['arming_s'],auto_r['arming_m'],auto_r['speed_kt'],
+                        auto_r['spread_m'],man_r['spread_m'],dis_r['spread_m']))
+                else:
+                    row=('<tr><td>俯冲轰炸</td><td>-</td><td>%.0f × %.0f m</td><td>%.0f × %.0f m</td><td>%.0f × %.0f m</td></tr>' % (
+                        auto_r['width_m'],auto_r['length_m'],man_r['width_m'],man_r['length_m'],
+                        dis_r['width_m'],dis_r['length_m']))
+                if row not in seen:
+                    seen.add(row)
+                    rows_html.append(row)
+            if rows_html:
+                carrier_preview=('<table><thead><tr><th>机种</th><th>鱼雷上浮</th><th>自动散布</th>'
+                                 '<th>手投散布</th><th>干扰手投</th></tr></thead><tbody>%s</tbody></table>' % ''.join(rows_html))
+        except Exception:
+            carrier_preview=''
+    if not carrier_preview:
+        carrier_preview='<p>当前选中的战舰不是航母；切到航母后打开本页，可查看各机种鱼雷上浮时间和炸弹散布估算。</p>'
+    carrier_html=('<h3 id="carrier-aim">航母投放与瞄准</h3>'
+                  '<p>修改仅影响玩家自己的航母，下次出战生效。通知客户端的手动/干扰状态与服务端实际落点保持一致。</p>%s'
+                  '<label><input type="checkbox" name="auto" value="1"%s> 自动攻击使用手投散布</label>'
+                  '<label>防空/缠斗干扰 <select name="disrupt">%s</select></label>'
+                  '<label>散布倍率（%%） <input name="spread" type="number" min="0" max="%d" value="%d" required></label>'
+                  '<button type="submit">保存航母设置</button></form>%s') % (
+                      form('carrierAim'),' checked' if aim_auto else '',disrupt_options,
+                      MAX_DISPERSION,int(round(aim_scale*100)),carrier_preview)
     return ('''<section class="guideText localSettings"><h1>设置</h1><h2>玩家资料</h2>%s
         <label>玩家名字 <input name="name" value="%s" minlength="2" maxlength="%d" required></label>
         <button type="submit">保存名字</button></form><h2>内置修改器</h2>
@@ -262,7 +312,7 @@ def settings_page(state,nonce):
         <button type="submit">保存散布风格</button></form>
         <h3>电脑舰防空火力</h3><p>适用于敌我电脑舰，下次出战生效。</p>%s
         <label>强度 <select name="level">%s</select></label>
-        <button type="submit">保存防空火力</button></form>
+        <button type="submit">保存防空火力</button></form>%s
         <h3 id="rts-controls">航母 RTS 操作指南</h3>
         <dl>
           <dt>选舰与中队</dt><dd><kbd>1</kbd> 选母舰，<kbd>2</kbd> 起的数字键按底栏选择中队，按住 <kbd>Shift</kbd> 加选。</dd>
@@ -275,7 +325,7 @@ def settings_page(state,nonce):
         form('playerName'),cgi.escape(player_name(state),quote=True),PLAYER_NAME_MAX,
         form('currency'),currency_options,MAX_BALANCE,form('research'),ship_options(True),
         form('dispersion'),ship_options(False),MAX_DISPERSION,dispersion(state,state['activeShip']),
-        '<h4>已修改舰船</h4><ul>'+overrides+'</ul>' if overrides else '',form('dispersionStyle'),style_options,form('aiAA'),aa_options))
+        '<h4>已修改舰船</h4><ul>'+overrides+'</ul>' if overrides else '',form('dispersionStyle'),style_options,form('aiAA'),aa_options,carrier_html))
 
 
 def render(state,page,nonce,message=''):

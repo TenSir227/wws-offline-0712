@@ -19,6 +19,7 @@ DEFAULT_DISPERSION_STYLE = 'lesta'
 AI_AA_LEVELS = ((1, '很弱', .25), (2, '较弱', .5), (3, '标准', 1.),
                 (4, '较强', 1.5), (5, '很强', 2.))
 DEFAULT_AI_AA_LEVEL = 3
+CARRIER_DISRUPT_LEVELS = (0, 50, 100)
 _INTEGER = re.compile(r'^[0-9]{1,10}\Z')
 PLAYER_NAME_MAX = 24
 PLAYER_NAME_GUIDE = '请输入 2–24 个字符，可用中文、字母、数字、空格、下划线和连字符。'
@@ -64,6 +65,16 @@ def ai_aa_multiplier(state):
     return AI_AA_LEVELS[ai_aa_level(state)-1][2]
 
 
+def carrier_aim(state):
+    """(auto attacks use manual spread, enemy-AA spread factor 0..1, spread multiplier)."""
+    cfg = state.get('carrierAim') or {}
+    disrupt = cfg.get('disrupt', 100)
+    spread = cfg.get('spread', 100)
+    return (bool(cfg.get('auto')),
+            (disrupt if disrupt in CARRIER_DISRUPT_LEVELS else 100) / 100.,
+            (spread if type(spread) in (int, long) and 0 <= spread <= MAX_DISPERSION else 100) / 100.)
+
+
 def has_main_battery(sid, ship):
     modules = port_ships._installed(ship, b'')
     return str(modules.get('_Artillery')) in CATALOG['ships'].get(str(sid), {}).get(str(modules.get('_Hull')), {})
@@ -90,6 +101,14 @@ def apply(state, params):
             raise ValueError('Invalid AI anti-air level')
         state['aiAntiAirLevel'] = level
         return '电脑舰防空火力已保存，下次出战生效。'
+    if operation == 'carrierAim':
+        disrupt = _integer(params, 'disrupt', 100)
+        if disrupt not in CARRIER_DISRUPT_LEVELS:
+            raise ValueError('Invalid disruption level')
+        auto = 'auto' in params and _field(params, 'auto') == '1'
+        state['carrierAim'] = dict(auto=auto, disrupt=disrupt,
+                                   spread=_integer(params, 'spread', MAX_DISPERSION))
+        return '航母投放设置已保存，下次出战生效。'
     if operation == 'dispersionStyle':
         key = _field(params, 'style')
         if key not in dict(DISPERSION_STYLES):
